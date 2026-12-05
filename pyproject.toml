@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "swarmarium"
+version = "1.0.0"
+description = "Swarmarium core v1.0 authoritative work-order control plane"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+postgres = [
+    "psycopg[binary]>=3.1",
+]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+swarmarium = "swarmarium.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["swarmarium*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]

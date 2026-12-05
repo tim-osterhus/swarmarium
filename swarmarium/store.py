@@ -1,0 +1,1963 @@
+"""Transactional storage authority for Swarmarium (SQLite & PostgreSQL)."""
+
+from __future__ import annotations
+
+import importlib
+import json
+import os
+import random
+import re
+import sqlite3
+import threading
+import time
+import uuid
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Callable, Iterable, Iterator
+
+from .auth import DEFAULT_TEST_ACTORS, DUMMY_TOKEN_HASH, hash_token, verify_token
+from .models import (
+    ALL_PERMISSIONS_SET,
+    Actor,
+    AuditEvent,
+    AuditEventType,
+    AuthenticationError,
+    AuthorizationError,
+    BadRequestError,
+    ConflictError,
+    LeaseInfo,
+    MutationAction,
+    MutationResult,
+    NotFoundError,
+    Review,
+    ReviewVerdict,
+    Submission,
+    ValidationError,
+    WorkOrder,
+    WorkOrderStatus,
+    canonical_json,
+    hash_request,
+    validate_actor_id,
+    validate_idempotency_key,
+    validate_lease_seconds,
+    validate_non_empty_str,
+    validate_optional_str,
+    validate_payload_dict,
+    validate_permissions,
+    validate_sha256,
+    validate_status_filter,
+    validate_strict_int,
+    validate_verdict,
+)
+
+ClockFn = Callable[[], int]
+ConnectFn = Callable[[str], Any]
+
+_SQLITE_BUSY_TIMEOUT_MS = 5_000
+_SQLITE_MAX_LOCK_RETRIES = 60
+_PG_AUTHORITY_LOCK_NAMESPACE: int = 0x53574152  # "SWAR" signed INT4 namespace
+_URI_SCHEME_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*)://")
+_WIN_DRIVE_URI_PATH_RE = re.compile(r"^/[A-Za-z]:[\\/]")
+
+
+def default_clock_ms() -> int:
+    """Return current UTC epoch time in milliseconds."""
+    return time.time_ns() // 1_000_000
+
+
+def _load_postgres_connect() -> ConnectFn:
+    """Lazily import psycopg (v3) or psycopg2 (v2) only when needed for PostgreSQL."""
+    for mod_name in ("psycopg", "psycopg2"):
+        try:
+            mod = importlib.import_module(mod_name)
+        except ImportError:
+            continue
+        connect = getattr(mod, "connect", None)
+        if callable(connect):
+            return connect
+    raise RuntimeError(
+        "PostgreSQL DSN requires optional driver 'psycopg' (v3) or 'psycopg2' (v2). "
+        "Install with: pip install 'psycopg[binary]>=3.1'"
+    )
+
+
+def _extract_uri_scheme(raw: str) -> str | None:
+    match = _URI_SCHEME_RE.match(raw.lstrip())
+    if match is None:
+        return None
+    return match.group(1).lower()
+
+
+def _normalize_sqlite_path(dsn: str | os.PathLike[str]) -> str:
+    raw = os.fspath(dsn)
+    if not isinstance(raw, str):
+        raise ValueError("SQLite path must be a string or path")
+    if not raw or not raw.strip():
+        raise ValueError("SQLite path must not be empty")
+    scheme = _extract_uri_scheme(raw)
+    if scheme is not None:
+        if scheme != "sqlite":
+            raise ValueError(
+                f"Unsupported URI scheme '{scheme}' for SQLite store; "
+                "expected a local path, ':memory:', or 'sqlite://' URI"
+            )
+        after_scheme = raw.lstrip()[len("sqlite://") :]
+        if not after_scheme or not after_scheme.strip():
+            raise ValueError("SQLite DSN path must not be empty")
+        if after_scheme.startswith("/"):
+            stripped_leading = after_scheme.lstrip("/")
+            if not stripped_leading or not stripped_leading.strip():
+                raise ValueError("SQLite DSN path must not be empty")
+            if stripped_leading == ":memory:":
+                return ":memory:"
+            collapsed = "/" + stripped_leading
+            if _WIN_DRIVE_URI_PATH_RE.match(collapsed) is not None:
+                return collapsed[1:]
+            return collapsed
+        first_sep = len(after_scheme)
+        for sep in ("/", "\\"):
+            idx = after_scheme.find(sep)
+            if idx != -1 and idx < first_sep:
+                first_sep = idx
+        if "@" in after_scheme[:first_sep]:
+            raise ValueError(
+                "SQLite URI must not include credentials or authority information"
+            )
+        return after_scheme
+    return raw
+
+
+@contextmanager
+def _cursor(conn: Any) -> Iterator[Any]:
+    cur = conn.cursor()
+    try:
+        yield cur
+    finally:
+        close_fn = getattr(cur, "close", None)
+        if callable(close_fn):
+            close_fn()
+
+
+def _fetchone_dict(cur: Any) -> dict[str, Any] | None:
+    row = cur.fetchone()
+    if row is None:
+        return None
+    cols = [desc[0] for desc in cur.description]
+    return dict(zip(cols, row))
+
+
+def _fetchall_dicts(cur: Any) -> list[dict[str, Any]]:
+    rows = cur.fetchall()
+    if not rows:
+        return []
+    cols = [desc[0] for desc in cur.description]
+    return [dict(zip(cols, row)) for row in rows]
+
+
+def _is_sqlite_busy_error(exc: sqlite3.OperationalError) -> bool:
+    msg = str(exc).lower()
+    return "locked" in msg or "busy" in msg
+
+
+class AuthorityStore:
+    """Base transactional authority store implementing Swarmarium v1.0 invariants."""
+
+    _placeholder: str = "?"
+    _row_lock_clause: str = ""
+    _audit_seq_column_ddl: str = "INTEGER PRIMARY KEY AUTOINCREMENT"
+
+    def __init__(self, *, clock_fn: ClockFn | None = None) -> None:
+        self._clock_fn: ClockFn = default_clock_ms if clock_fn is None else clock_fn
+
+    @property
+    def backend(self) -> str:
+        raise NotImplementedError
+
+    def _now_ms(self) -> int:
+        now = self._clock_fn()
+        if isinstance(now, bool) or not isinstance(now, int):
+            raise RuntimeError("clock_fn must return an integer UTC epoch milliseconds value")
+        return now
+
+    @contextmanager
+    def _transaction(self, *, write: bool = False) -> Iterator[Any]:
+        raise NotImplementedError
+
+    def _is_unique_violation(self, exc: BaseException) -> bool:
+        raise NotImplementedError
+
+    def close(self) -> None:
+        """Close any persistent resources held by the store."""
+
+    def __enter__(self) -> AuthorityStore:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def _schema_statements(self) -> tuple[str, ...]:
+        return (
+            """
+            CREATE TABLE IF NOT EXISTS actors (
+                actor_id TEXT PRIMARY KEY,
+                display_name TEXT NOT NULL,
+                token_hash TEXT NOT NULL UNIQUE,
+                permissions_json TEXT NOT NULL,
+                active INTEGER NOT NULL CHECK (active IN (0, 1)),
+                created_at_ms BIGINT NOT NULL,
+                updated_at_ms BIGINT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS work_orders (
+                work_order_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                description TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                status TEXT NOT NULL CHECK (
+                    status IN ('OPEN', 'CLAIMED', 'SUBMITTED', 'APPROVED', 'CHANGES_REQUESTED')
+                ),
+                version INTEGER NOT NULL CHECK (version >= 1),
+                fence_token INTEGER NOT NULL CHECK (fence_token >= 0),
+                created_by TEXT NOT NULL REFERENCES actors(actor_id),
+                active_holder_id TEXT NULL REFERENCES actors(actor_id),
+                claimed_at_ms BIGINT NULL,
+                lease_expires_at_ms BIGINT NULL,
+                latest_submission_rev INTEGER NOT NULL CHECK (latest_submission_rev >= 0),
+                created_at_ms BIGINT NOT NULL,
+                updated_at_ms BIGINT NOT NULL,
+                CHECK (
+                    (
+                        status = 'CLAIMED'
+                        AND active_holder_id IS NOT NULL
+                        AND claimed_at_ms IS NOT NULL
+                        AND lease_expires_at_ms IS NOT NULL
+                    )
+                    OR (
+                        status <> 'CLAIMED'
+                        AND active_holder_id IS NULL
+                        AND claimed_at_ms IS NULL
+                        AND lease_expires_at_ms IS NULL
+                    )
+                )
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_work_orders_status ON work_orders (status)",
+            "CREATE INDEX IF NOT EXISTS idx_work_orders_status_lease ON work_orders (status, lease_expires_at_ms)",
+            """
+            CREATE TABLE IF NOT EXISTS submissions (
+                submission_id TEXT PRIMARY KEY,
+                work_order_id TEXT NOT NULL REFERENCES work_orders(work_order_id),
+                revision INTEGER NOT NULL CHECK (revision >= 1),
+                submitter_actor_id TEXT NOT NULL REFERENCES actors(actor_id),
+                fence_token INTEGER NOT NULL CHECK (fence_token >= 1),
+                artifact_ref TEXT NOT NULL,
+                artifact_sha256 TEXT NOT NULL CHECK (LENGTH(artifact_sha256) = 64),
+                test_evidence_json TEXT NOT NULL,
+                created_at_ms BIGINT NOT NULL,
+                UNIQUE (work_order_id, revision)
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS reviews (
+                review_id TEXT PRIMARY KEY,
+                work_order_id TEXT NOT NULL REFERENCES work_orders(work_order_id),
+                submission_revision INTEGER NOT NULL CHECK (submission_revision >= 1),
+                artifact_sha256 TEXT NOT NULL CHECK (LENGTH(artifact_sha256) = 64),
+                reviewer_actor_id TEXT NOT NULL REFERENCES actors(actor_id),
+                verdict TEXT NOT NULL CHECK (verdict IN ('APPROVE', 'REQUEST_CHANGES')),
+                notes TEXT NOT NULL,
+                created_at_ms BIGINT NOT NULL,
+                UNIQUE (work_order_id, submission_revision),
+                FOREIGN KEY (work_order_id, submission_revision)
+                    REFERENCES submissions(work_order_id, revision)
+            )
+            """,
+            f"""
+            CREATE TABLE IF NOT EXISTS audit_events (
+                seq {self._audit_seq_column_ddl},
+                event_type TEXT NOT NULL,
+                work_order_id TEXT NOT NULL REFERENCES work_orders(work_order_id),
+                actor_id TEXT NOT NULL REFERENCES actors(actor_id),
+                version INTEGER NOT NULL,
+                fence_token INTEGER NOT NULL,
+                payload_json TEXT NOT NULL,
+                created_at_ms BIGINT NOT NULL
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_audit_events_work_order_seq ON audit_events (work_order_id, seq)",
+            """
+            CREATE TABLE IF NOT EXISTS idempotency_records (
+                actor_id TEXT NOT NULL REFERENCES actors(actor_id),
+                action TEXT NOT NULL,
+                idempotency_key TEXT NOT NULL,
+                request_hash TEXT NOT NULL,
+                response_status INTEGER NOT NULL,
+                response_body_json TEXT NOT NULL,
+                created_at_ms BIGINT NOT NULL,
+                PRIMARY KEY (actor_id, action, idempotency_key)
+            )
+            """,
+        )
+
+    def init_schema(self) -> None:
+        with self._transaction(write=True) as conn:
+            with _cursor(conn) as cur:
+                for stmt in self._schema_statements():
+                    cur.execute(stmt.strip())
+
+    def health_check(self) -> dict[str, Any]:
+        with self._transaction(write=False) as conn:
+            with _cursor(conn) as cur:
+                cur.execute("SELECT 1")
+                cur.fetchone()
+        return {
+            "status": "ok",
+            "backend": self.backend,
+            "server_time_ms": self._now_ms(),
+        }
+
+    # --- Row decoding helpers ---
+
+    @staticmethod
+    def _row_to_actor(row: dict[str, Any]) -> Actor:
+        perms_raw = json.loads(row["permissions_json"])
+        perms = tuple(sorted(str(p) for p in perms_raw))
+        return Actor(
+            actor_id=str(row["actor_id"]),
+            display_name=str(row["display_name"]),
+            permissions=perms,
+            active=bool(int(row["active"])),
+            token_hash=str(row["token_hash"]),
+            created_at_ms=int(row["created_at_ms"]),
+            updated_at_ms=int(row["updated_at_ms"]),
+        )
+
+    @staticmethod
+    def _row_to_work_order(row: dict[str, Any]) -> WorkOrder:
+        return WorkOrder(
+            work_order_id=str(row["work_order_id"]),
+            title=str(row["title"]),
+            description=str(row["description"]),
+            payload=json.loads(row["payload_json"]),
+            status=str(row["status"]),
+            version=int(row["version"]),
+            fence_token=int(row["fence_token"]),
+            created_by=str(row["created_by"]),
+            active_holder_id=(
+                None if row["active_holder_id"] is None else str(row["active_holder_id"])
+            ),
+            claimed_at_ms=(
+                None if row["claimed_at_ms"] is None else int(row["claimed_at_ms"])
+            ),
+            lease_expires_at_ms=(
+                None
+                if row["lease_expires_at_ms"] is None
+                else int(row["lease_expires_at_ms"])
+            ),
+            latest_submission_rev=int(row["latest_submission_rev"]),
+            created_at_ms=int(row["created_at_ms"]),
+            updated_at_ms=int(row["updated_at_ms"]),
+        )
+
+    @staticmethod
+    def _row_to_submission(row: dict[str, Any]) -> Submission:
+        return Submission(
+            submission_id=str(row["submission_id"]),
+            work_order_id=str(row["work_order_id"]),
+            revision=int(row["revision"]),
+            submitter_actor_id=str(row["submitter_actor_id"]),
+            fence_token=int(row["fence_token"]),
+            artifact_ref=str(row["artifact_ref"]),
+            artifact_sha256=str(row["artifact_sha256"]),
+            test_evidence=json.loads(row["test_evidence_json"]),
+            created_at_ms=int(row["created_at_ms"]),
+        )
+
+    @staticmethod
+    def _row_to_review(row: dict[str, Any]) -> Review:
+        return Review(
+            review_id=str(row["review_id"]),
+            work_order_id=str(row["work_order_id"]),
+            submission_revision=int(row["submission_revision"]),
+            artifact_sha256=str(row["artifact_sha256"]),
+            reviewer_actor_id=str(row["reviewer_actor_id"]),
+            verdict=str(row["verdict"]),
+            notes=str(row["notes"]),
+            created_at_ms=int(row["created_at_ms"]),
+        )
+
+    @staticmethod
+    def _row_to_audit_event(row: dict[str, Any]) -> AuditEvent:
+        return AuditEvent(
+            seq=int(row["seq"]),
+            event_type=str(row["event_type"]),
+            work_order_id=str(row["work_order_id"]),
+            actor_id=str(row["actor_id"]),
+            version=int(row["version"]),
+            fence_token=int(row["fence_token"]),
+            payload=json.loads(row["payload_json"]),
+            created_at_ms=int(row["created_at_ms"]),
+        )
+
+    # --- Internal DB helpers ---
+
+    def _authenticate_in_txn(self, conn: Any, token: str) -> Actor:
+        if not isinstance(token, str) or not token.strip():
+            verify_token("", DUMMY_TOKEN_HASH)
+            raise AuthenticationError("UNAUTHORIZED", "Missing or invalid bearer token")
+
+        token_digest = hash_token(token)
+        ph = self._placeholder
+        with _cursor(conn) as cur:
+            cur.execute(
+                f"SELECT actor_id, display_name, token_hash, permissions_json, active, "
+                f"created_at_ms, updated_at_ms "
+                f"FROM actors WHERE token_hash = {ph}",
+                (token_digest,),
+            )
+            row = _fetchone_dict(cur)
+
+        if row is None:
+            verify_token(token, DUMMY_TOKEN_HASH)
+            raise AuthenticationError("UNAUTHORIZED", "Invalid bearer token")
+
+        actor = self._row_to_actor(row)
+        if not verify_token(token, actor.token_hash):
+            raise AuthenticationError("UNAUTHORIZED", "Invalid bearer token")
+        if not actor.active:
+            raise AuthenticationError(
+                "ACTOR_INACTIVE",
+                f"Actor '{actor.actor_id}' is inactive",
+            )
+        return actor
+
+    @staticmethod
+    def _require_permission(actor: Actor, permission: str) -> None:
+        if not actor.has_permission(permission):
+            raise AuthorizationError(
+                "PERMISSION_DENIED",
+                f"Actor '{actor.actor_id}' lacks required permission '{permission}'",
+            )
+
+    def _lookup_idempotency(
+        self,
+        conn: Any,
+        actor_id: str,
+        action: str,
+        idempotency_key: str,
+        request_hash: str,
+    ) -> MutationResult | None:
+        ph = self._placeholder
+        with _cursor(conn) as cur:
+            cur.execute(
+                f"SELECT request_hash, response_status, response_body_json "
+                f"FROM idempotency_records "
+                f"WHERE actor_id = {ph} AND action = {ph} AND idempotency_key = {ph}",
+                (actor_id, action, idempotency_key),
+            )
+            row = _fetchone_dict(cur)
+
+        if row is None:
+            return None
+        if str(row["request_hash"]) != request_hash:
+            raise ConflictError(
+                "IDEMPOTENCY_KEY_MISMATCH",
+                f"Idempotency-Key '{idempotency_key}' was already used with a different request payload or target",
+            )
+        return MutationResult(
+            status_code=int(row["response_status"]),
+            body=json.loads(row["response_body_json"]),
+            replayed=True,
+        )
+
+    def _insert_idempotency(
+        self,
+        conn: Any,
+        *,
+        actor_id: str,
+        action: str,
+        idempotency_key: str,
+        request_hash: str,
+        response_status: int,
+        response_body: dict[str, Any],
+        created_at_ms: int,
+    ) -> None:
+        ph = self._placeholder
+        with _cursor(conn) as cur:
+            cur.execute(
+                f"INSERT INTO idempotency_records "
+                f"(actor_id, action, idempotency_key, request_hash, response_status, "
+                f"response_body_json, created_at_ms) "
+                f"VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph})",
+                (
+                    actor_id,
+                    action,
+                    idempotency_key,
+                    request_hash,
+                    response_status,
+                    canonical_json(response_body),
+                    created_at_ms,
+                ),
+            )
+
+    def _insert_audit_event(
+        self,
+        conn: Any,
+        *,
+        event_type: str,
+        work_order_id: str,
+        actor_id: str,
+        version: int,
+        fence_token: int,
+        payload: dict[str, Any],
+        created_at_ms: int,
+    ) -> int:
+        ph = self._placeholder
+        with _cursor(conn) as cur:
+            cur.execute(
+                f"INSERT INTO audit_events "
+                f"(event_type, work_order_id, actor_id, version, fence_token, "
+                f"payload_json, created_at_ms) "
+                f"VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}) RETURNING seq",
+                (
+                    event_type,
+                    work_order_id,
+                    actor_id,
+                    version,
+                    fence_token,
+                    canonical_json(payload),
+                    created_at_ms,
+                ),
+            )
+            row = cur.fetchone()
+        return int(row[0]) if row is not None else 0
+
+    def _load_work_order(
+        self,
+        conn: Any,
+        work_order_id: str,
+        *,
+        for_update: bool = False,
+    ) -> WorkOrder:
+        ph = self._placeholder
+        lock_clause = self._row_lock_clause if for_update else ""
+        with _cursor(conn) as cur:
+            cur.execute(
+                f"SELECT work_order_id, title, description, payload_json, status, version, "
+                f"fence_token, created_by, active_holder_id, claimed_at_ms, "
+                f"lease_expires_at_ms, latest_submission_rev, created_at_ms, updated_at_ms "
+                f"FROM work_orders WHERE work_order_id = {ph}{lock_clause}",
+                (work_order_id,),
+            )
+            row = _fetchone_dict(cur)
+        if row is None:
+            raise NotFoundError(
+                "WORK_ORDER_NOT_FOUND",
+                f"Work order '{work_order_id}' was not found",
+            )
+        return self._row_to_work_order(row)
+
+    def _recover_idempotent_race(
+        self,
+        *,
+        token: str,
+        permission: str,
+        action: str,
+        idempotency_key: str,
+        request_hash: str,
+    ) -> MutationResult | None:
+        with self._transaction(write=False) as conn:
+            actor = self._authenticate_in_txn(conn, token)
+            self._require_permission(actor, permission)
+            return self._lookup_idempotency(
+                conn,
+                actor.actor_id,
+                action,
+                idempotency_key,
+                request_hash,
+            )
+
+    # --- Auth & store-only admin/test helpers (NOT exposed on HTTP) ---
+
+    def authenticate(self, token: str) -> Actor:
+        with self._transaction(write=False) as conn:
+            return self._authenticate_in_txn(conn, token)
+
+    def seed_default_test_actors(self, *, overwrite: bool = False) -> list[dict[str, Any]]:
+        now_ms = self._now_ms()
+        ph = self._placeholder
+        if overwrite:
+            sql = (
+                f"INSERT INTO actors "
+                f"(actor_id, display_name, token_hash, permissions_json, active, "
+                f"created_at_ms, updated_at_ms) "
+                f"VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}) "
+                f"ON CONFLICT (actor_id) DO UPDATE SET "
+                f"display_name = EXCLUDED.display_name, "
+                f"token_hash = EXCLUDED.token_hash, "
+                f"permissions_json = EXCLUDED.permissions_json, "
+                f"active = EXCLUDED.active, "
+                f"updated_at_ms = EXCLUDED.updated_at_ms"
+            )
+        else:
+            sql = (
+                f"INSERT INTO actors "
+                f"(actor_id, display_name, token_hash, permissions_json, active, "
+                f"created_at_ms, updated_at_ms) "
+                f"VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}) "
+                f"ON CONFLICT (actor_id) DO NOTHING"
+            )
+
+        seeded: list[dict[str, Any]] = []
+        with self._transaction(write=True) as conn:
+            with _cursor(conn) as cur:
+                for spec in DEFAULT_TEST_ACTORS:
+                    perms = validate_permissions(spec["permissions"])
+                    token = str(spec["token"])
+                    cur.execute(
+                        sql,
+                        (
+                            spec["actor_id"],
+                            spec["display_name"],
+                            hash_token(token),
+                            canonical_json(list(perms)),
+                            1,
+                            now_ms,
+                            now_ms,
+                        ),
+                    )
+                    seeded.append(
+                        {
+                            "actor_id": spec["actor_id"],
+                            "display_name": spec["display_name"],
+                            "permissions": list(perms),
+                            "token": token,
+                        }
+                    )
+        return seeded
+
+    def upsert_actor(
+        self,
+        actor_id: str,
+        display_name: str,
+        token: str,
+        permissions: Iterable[str],
+        *,
+        active: bool = True,
+    ) -> Actor:
+        actor_id = validate_actor_id(actor_id)
+        display_name = validate_non_empty_str(display_name, "display_name", max_length=256)
+        if not isinstance(token, str) or not token.strip():
+            raise ValidationError("VALIDATION_ERROR", "token must be a non-empty string")
+        perms = validate_permissions(permissions)
+        if not isinstance(active, bool):
+            raise ValidationError("VALIDATION_ERROR", "active must be a boolean")
+
+        token_digest = hash_token(token)
+        now_ms = self._now_ms()
+        ph = self._placeholder
+
+        try:
+            with self._transaction(write=True) as conn:
+                with _cursor(conn) as cur:
+                    cur.execute(
+                        f"INSERT INTO actors "
+                        f"(actor_id, display_name, token_hash, permissions_json, active, "
+                        f"created_at_ms, updated_at_ms) "
+                        f"VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}) "
+                        f"ON CONFLICT (actor_id) DO UPDATE SET "
+                        f"display_name = EXCLUDED.display_name, "
+                        f"token_hash = EXCLUDED.token_hash, "
+                        f"permissions_json = EXCLUDED.permissions_json, "
+                        f"active = EXCLUDED.active, "
+                        f"updated_at_ms = EXCLUDED.updated_at_ms",
+                        (
+                            actor_id,
+                            display_name,
+                            token_digest,
+                            canonical_json(list(perms)),
+                            1 if active else 0,
+                            now_ms,
+                            now_ms,
+                        ),
+                    )
+                    cur.execute(
+                        f"SELECT actor_id, display_name, token_hash, permissions_json, "
+                        f"active, created_at_ms, updated_at_ms "
+                        f"FROM actors WHERE actor_id = {ph}",
+                        (actor_id,),
+                    )
+                    row = _fetchone_dict(cur)
+        except Exception as exc:
+            if self._is_unique_violation(exc):
+                raise ConflictError(
+                    "TOKEN_CONFLICT",
+                    "Bearer token is already assigned to another actor",
+                ) from exc
+            raise
+
+        assert row is not None
+        return self._row_to_actor(row)
+
+    def get_actor(self, actor_id: str) -> Actor:
+        ph = self._placeholder
+        with self._transaction(write=False) as conn:
+            with _cursor(conn) as cur:
+                cur.execute(
+                    f"SELECT actor_id, display_name, token_hash, permissions_json, "
+                    f"active, created_at_ms, updated_at_ms "
+                    f"FROM actors WHERE actor_id = {ph}",
+                    (actor_id,),
+                )
+                row = _fetchone_dict(cur)
+        if row is None:
+            raise NotFoundError("ACTOR_NOT_FOUND", f"Actor '{actor_id}' was not found")
+        return self._row_to_actor(row)
+
+    def list_actors(self) -> list[Actor]:
+        with self._transaction(write=False) as conn:
+            with _cursor(conn) as cur:
+                cur.execute(
+                    "SELECT actor_id, display_name, token_hash, permissions_json, "
+                    "active, created_at_ms, updated_at_ms "
+                    "FROM actors ORDER BY actor_id ASC"
+                )
+                rows = _fetchall_dicts(cur)
+        return [self._row_to_actor(r) for r in rows]
+
+    def snapshot_actor_permissions(self) -> dict[str, list[str]]:
+        return {actor.actor_id: list(actor.permissions) for actor in self.list_actors()}
+
+    def set_actor_permissions(
+        self,
+        actor_id: str,
+        permissions: Iterable[str],
+    ) -> Actor:
+        perms = validate_permissions(permissions)
+        now_ms = self._now_ms()
+        ph = self._placeholder
+        with self._transaction(write=True) as conn:
+            with _cursor(conn) as cur:
+                cur.execute(
+                    f"UPDATE actors SET permissions_json = {ph}, updated_at_ms = {ph} "
+                    f"WHERE actor_id = {ph}",
+                    (canonical_json(list(perms)), now_ms, actor_id),
+                )
+                cur.execute(
+                    f"SELECT actor_id, display_name, token_hash, permissions_json, "
+                    f"active, created_at_ms, updated_at_ms "
+                    f"FROM actors WHERE actor_id = {ph}",
+                    (actor_id,),
+                )
+                row = _fetchone_dict(cur)
+            if row is None:
+                raise NotFoundError("ACTOR_NOT_FOUND", f"Actor '{actor_id}' was not found")
+            return self._row_to_actor(row)
+
+    def revoke_actor_permission(self, actor_id: str, permission: str) -> Actor:
+        if not isinstance(permission, str) or permission not in ALL_PERMISSIONS_SET:
+            raise ValidationError("VALIDATION_ERROR", f"Invalid permission: {permission!r}")
+        now_ms = self._now_ms()
+        ph = self._placeholder
+        with self._transaction(write=True) as conn:
+            with _cursor(conn) as cur:
+                cur.execute(
+                    f"SELECT actor_id, display_name, token_hash, permissions_json, "
+                    f"active, created_at_ms, updated_at_ms "
+                    f"FROM actors WHERE actor_id = {ph}{self._row_lock_clause}",
+                    (actor_id,),
+                )
+                row = _fetchone_dict(cur)
+                if row is None:
+                    raise NotFoundError("ACTOR_NOT_FOUND", f"Actor '{actor_id}' was not found")
+                actor = self._row_to_actor(row)
+                remaining = tuple(sorted(p for p in actor.permissions if p != permission))
+                cur.execute(
+                    f"UPDATE actors SET permissions_json = {ph}, updated_at_ms = {ph} "
+                    f"WHERE actor_id = {ph}",
+                    (canonical_json(list(remaining)), now_ms, actor_id),
+                )
+                return Actor(
+                    actor_id=actor.actor_id,
+                    display_name=actor.display_name,
+                    permissions=remaining,
+                    active=actor.active,
+                    token_hash=actor.token_hash,
+                    created_at_ms=actor.created_at_ms,
+                    updated_at_ms=now_ms,
+                )
+
+    def set_actor_active(self, actor_id: str, active: bool) -> Actor:
+        if not isinstance(active, bool):
+            raise ValidationError("VALIDATION_ERROR", "active must be a boolean")
+        now_ms = self._now_ms()
+        ph = self._placeholder
+        with self._transaction(write=True) as conn:
+            with _cursor(conn) as cur:
+                cur.execute(
+                    f"UPDATE actors SET active = {ph}, updated_at_ms = {ph} "
+                    f"WHERE actor_id = {ph}",
+                    (1 if active else 0, now_ms, actor_id),
+                )
+                cur.execute(
+                    f"SELECT actor_id, display_name, token_hash, permissions_json, "
+                    f"active, created_at_ms, updated_at_ms "
+                    f"FROM actors WHERE actor_id = {ph}",
+                    (actor_id,),
+                )
+                row = _fetchone_dict(cur)
+            if row is None:
+                raise NotFoundError("ACTOR_NOT_FOUND", f"Actor '{actor_id}' was not found")
+            return self._row_to_actor(row)
+
+    # --- Read operations (require work:read) ---
+
+    def list_work_orders(
+        self,
+        token: str,
+        *,
+        status: str | None = None,
+        available: bool | None = None,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        with self._transaction(write=False) as conn:
+            actor = self._authenticate_in_txn(conn, token)
+            self._require_permission(actor, "work:read")
+
+            status_filter = validate_status_filter(status)
+            if available is not None and not isinstance(available, bool):
+                raise BadRequestError(
+                    "INVALID_QUERY_PARAM",
+                    "available must be a boolean or None",
+                )
+            limit_val = validate_strict_int(
+                limit,
+                "limit",
+                min_value=1,
+                max_value=500,
+                error_cls=BadRequestError,
+                error_code="INVALID_QUERY_PARAM",
+            )
+
+            now_ms = self._now_ms()
+            ph = self._placeholder
+            where_clauses: list[str] = []
+            params: list[Any] = []
+
+            if status_filter is not None:
+                where_clauses.append(f"status = {ph}")
+                params.append(status_filter)
+
+            if available is True:
+                where_clauses.append(
+                    f"(status IN ('OPEN', 'CHANGES_REQUESTED') "
+                    f"OR (status = 'CLAIMED' AND lease_expires_at_ms <= {ph}))"
+                )
+                params.append(now_ms)
+            elif available is False:
+                where_clauses.append(
+                    f"(status IN ('SUBMITTED', 'APPROVED') "
+                    f"OR (status = 'CLAIMED' AND lease_expires_at_ms > {ph}))"
+                )
+                params.append(now_ms)
+
+            where_sql = f" WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+            params.append(limit_val)
+
+            with _cursor(conn) as cur:
+                cur.execute(
+                    f"SELECT work_order_id, title, description, payload_json, status, "
+                    f"version, fence_token, created_by, active_holder_id, claimed_at_ms, "
+                    f"lease_expires_at_ms, latest_submission_rev, created_at_ms, updated_at_ms "
+                    f"FROM work_orders{where_sql} "
+                    f"ORDER BY created_at_ms ASC, work_order_id ASC LIMIT {ph}",
+                    tuple(params),
+                )
+                rows = _fetchall_dicts(cur)
+
+        work_orders = [self._row_to_work_order(r).to_dict() for r in rows]
+        return {"work_orders": work_orders, "server_time_ms": now_ms}
+
+    def get_work_order(self, token: str, work_order_id: str) -> dict[str, Any]:
+        ph = self._placeholder
+        with self._transaction(write=False) as conn:
+            actor = self._authenticate_in_txn(conn, token)
+            self._require_permission(actor, "work:read")
+
+            now_ms = self._now_ms()
+            wo = self._load_work_order(conn, work_order_id, for_update=False)
+
+            with _cursor(conn) as cur:
+                cur.execute(
+                    f"SELECT submission_id, work_order_id, revision, submitter_actor_id, "
+                    f"fence_token, artifact_ref, artifact_sha256, test_evidence_json, "
+                    f"created_at_ms "
+                    f"FROM submissions WHERE work_order_id = {ph} ORDER BY revision ASC",
+                    (work_order_id,),
+                )
+                sub_rows = _fetchall_dicts(cur)
+
+                cur.execute(
+                    f"SELECT review_id, work_order_id, submission_revision, artifact_sha256, "
+                    f"reviewer_actor_id, verdict, notes, created_at_ms "
+                    f"FROM reviews WHERE work_order_id = {ph} "
+                    f"ORDER BY submission_revision ASC",
+                    (work_order_id,),
+                )
+                rev_rows = _fetchall_dicts(cur)
+
+        lease = wo.lease_info(now_ms)
+        return {
+            "work_order": wo.to_dict(),
+            "lease": None if lease is None else lease.to_dict(),
+            "submissions": [self._row_to_submission(r).to_dict() for r in sub_rows],
+            "reviews": [self._row_to_review(r).to_dict() for r in rev_rows],
+            "server_time_ms": now_ms,
+        }
+
+    def list_audit_events(
+        self,
+        token: str,
+        *,
+        work_order_id: str | None = None,
+        after_seq: int = 0,
+        limit: int = 500,
+    ) -> dict[str, Any]:
+        ph = self._placeholder
+        with self._transaction(write=False) as conn:
+            actor = self._authenticate_in_txn(conn, token)
+            self._require_permission(actor, "work:read")
+
+            after_seq_val = validate_strict_int(
+                after_seq,
+                "after_seq",
+                min_value=0,
+                error_cls=BadRequestError,
+                error_code="INVALID_QUERY_PARAM",
+            )
+            limit_val = validate_strict_int(
+                limit,
+                "limit",
+                min_value=1,
+                max_value=1000,
+                error_cls=BadRequestError,
+                error_code="INVALID_QUERY_PARAM",
+            )
+
+            with _cursor(conn) as cur:
+                if work_order_id is not None:
+                    cur.execute(
+                        f"SELECT 1 FROM work_orders WHERE work_order_id = {ph}",
+                        (work_order_id,),
+                    )
+                    if cur.fetchone() is None:
+                        raise NotFoundError(
+                            "WORK_ORDER_NOT_FOUND",
+                            f"Work order '{work_order_id}' was not found",
+                        )
+                    cur.execute(
+                        f"SELECT seq, event_type, work_order_id, actor_id, version, "
+                        f"fence_token, payload_json, created_at_ms "
+                        f"FROM audit_events "
+                        f"WHERE work_order_id = {ph} AND seq > {ph} "
+                        f"ORDER BY seq ASC LIMIT {ph}",
+                        (work_order_id, after_seq_val, limit_val),
+                    )
+                else:
+                    cur.execute(
+                        f"SELECT seq, event_type, work_order_id, actor_id, version, "
+                        f"fence_token, payload_json, created_at_ms "
+                        f"FROM audit_events "
+                        f"WHERE seq > {ph} ORDER BY seq ASC LIMIT {ph}",
+                        (after_seq_val, limit_val),
+                    )
+                rows = _fetchall_dicts(cur)
+
+        return {"events": [self._row_to_audit_event(r).to_dict() for r in rows]}
+
+    # --- Atomic Mutations ---
+
+    def create_work_order(
+        self,
+        token: str,
+        *,
+        title: str,
+        description: str = "",
+        payload: dict[str, Any] | None = None,
+        idempotency_key: str | None = None,
+    ) -> MutationResult:
+        action = MutationAction.CREATE_WORK_ORDER.value
+        ph = self._placeholder
+        idem_key_out: str | None = None
+        req_hash_out: str | None = None
+
+        try:
+            with self._transaction(write=True) as conn:
+                actor = self._authenticate_in_txn(conn, token)
+                self._require_permission(actor, "work:create")
+
+                idem_key = validate_idempotency_key(idempotency_key)
+                valid_title = validate_non_empty_str(title, "title", max_length=500)
+                valid_desc = validate_optional_str(
+                    description, "description", max_length=10_000
+                )
+                valid_payload = validate_payload_dict(
+                    payload, "payload", allow_none=True, allow_empty=True
+                )
+
+                req_hash = hash_request(
+                    {
+                        "action": action,
+                        "title": valid_title,
+                        "description": valid_desc,
+                        "payload": valid_payload,
+                    }
+                )
+                idem_key_out = idem_key
+                req_hash_out = req_hash
+
+                if idem_key is not None:
+                    cached = self._lookup_idempotency(
+                        conn, actor.actor_id, action, idem_key, req_hash
+                    )
+                    if cached is not None:
+                        return cached
+
+                now_ms = self._now_ms()
+                work_order_id = f"wo-{uuid.uuid4().hex}"
+                wo = WorkOrder(
+                    work_order_id=work_order_id,
+                    title=valid_title,
+                    description=valid_desc,
+                    payload=valid_payload,
+                    status=WorkOrderStatus.OPEN.value,
+                    version=1,
+                    fence_token=0,
+                    created_by=actor.actor_id,
+                    active_holder_id=None,
+                    claimed_at_ms=None,
+                    lease_expires_at_ms=None,
+                    latest_submission_rev=0,
+                    created_at_ms=now_ms,
+                    updated_at_ms=now_ms,
+                )
+
+                with _cursor(conn) as cur:
+                    cur.execute(
+                        f"INSERT INTO work_orders "
+                        f"(work_order_id, title, description, payload_json, status, "
+                        f"version, fence_token, created_by, active_holder_id, "
+                        f"claimed_at_ms, lease_expires_at_ms, latest_submission_rev, "
+                        f"created_at_ms, updated_at_ms) "
+                        f"VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, "
+                        f"{ph}, {ph}, {ph}, {ph}, {ph}, {ph})",
+                        (
+                            wo.work_order_id,
+                            wo.title,
+                            wo.description,
+                            canonical_json(wo.payload),
+                            wo.status,
+                            wo.version,
+                            wo.fence_token,
+                            wo.created_by,
+                            None,
+                            None,
+                            None,
+                            wo.latest_submission_rev,
+                            wo.created_at_ms,
+                            wo.updated_at_ms,
+                        ),
+                    )
+
+                self._insert_audit_event(
+                    conn,
+                    event_type=AuditEventType.WORK_ORDER_CREATED.value,
+                    work_order_id=wo.work_order_id,
+                    actor_id=actor.actor_id,
+                    version=wo.version,
+                    fence_token=wo.fence_token,
+                    payload={"title": wo.title},
+                    created_at_ms=now_ms,
+                )
+
+                body = {"work_order": wo.to_dict()}
+                if idem_key is not None:
+                    self._insert_idempotency(
+                        conn,
+                        actor_id=actor.actor_id,
+                        action=action,
+                        idempotency_key=idem_key,
+                        request_hash=req_hash,
+                        response_status=201,
+                        response_body=body,
+                        created_at_ms=now_ms,
+                    )
+                return MutationResult(status_code=201, body=body, replayed=False)
+        except Exception as exc:
+            if (
+                idem_key_out is not None
+                and req_hash_out is not None
+                and self._is_unique_violation(exc)
+            ):
+                recovered = self._recover_idempotent_race(
+                    token=token,
+                    permission="work:create",
+                    action=action,
+                    idempotency_key=idem_key_out,
+                    request_hash=req_hash_out,
+                )
+                if recovered is not None:
+                    return recovered
+            raise
+
+    def claim_work_order(
+        self,
+        token: str,
+        work_order_id: str,
+        *,
+        expected_version: int,
+        lease_seconds: int = 300,
+        idempotency_key: str | None = None,
+    ) -> MutationResult:
+        action = MutationAction.CLAIM_WORK_ORDER.value
+        ph = self._placeholder
+        idem_key_out: str | None = None
+        req_hash_out: str | None = None
+
+        try:
+            with self._transaction(write=True) as conn:
+                actor = self._authenticate_in_txn(conn, token)
+                self._require_permission(actor, "work:claim")
+
+                idem_key = validate_idempotency_key(idempotency_key)
+                wo_id = validate_non_empty_str(
+                    work_order_id, "work_order_id", max_length=128
+                )
+                exp_ver = validate_strict_int(
+                    expected_version, "expected_version", min_value=1
+                )
+                lease_sec = validate_lease_seconds(lease_seconds)
+
+                req_hash = hash_request(
+                    {
+                        "action": action,
+                        "work_order_id": wo_id,
+                        "expected_version": exp_ver,
+                        "lease_seconds": lease_sec,
+                    }
+                )
+                idem_key_out = idem_key
+                req_hash_out = req_hash
+
+                if idem_key is not None:
+                    cached = self._lookup_idempotency(
+                        conn, actor.actor_id, action, idem_key, req_hash
+                    )
+                    if cached is not None:
+                        return cached
+
+                wo = self._load_work_order(conn, wo_id, for_update=True)
+
+                if idem_key is not None and self._row_lock_clause:
+                    cached = self._lookup_idempotency(
+                        conn, actor.actor_id, action, idem_key, req_hash
+                    )
+                    if cached is not None:
+                        return cached
+
+                if wo.version != exp_ver:
+                    raise ConflictError(
+                        "VERSION_CONFLICT",
+                        f"Expected version {exp_ver}, but current version is {wo.version}",
+                    )
+
+                now_ms = self._now_ms()
+                takeover = False
+                previous_holder_id: str | None = None
+                previous_fence_token: int | None = None
+
+                if wo.status in (
+                    WorkOrderStatus.OPEN.value,
+                    WorkOrderStatus.CHANGES_REQUESTED.value,
+                ):
+                    pass
+                elif wo.status == WorkOrderStatus.CLAIMED.value:
+                    if wo.lease_expires_at_ms is not None and now_ms >= wo.lease_expires_at_ms:
+                        takeover = True
+                        previous_holder_id = wo.active_holder_id
+                        previous_fence_token = wo.fence_token
+                    else:
+                        raise ConflictError(
+                            "ACTIVE_LEASE_CONFLICT",
+                            f"Work order '{wo_id}' currently has an active lease held by '{wo.active_holder_id}'",
+                        )
+                else:
+                    raise ConflictError(
+                        "INVALID_STATE",
+                        f"Work order '{wo_id}' cannot be claimed in status '{wo.status}'",
+                    )
+
+                new_version = wo.version + 1
+                new_fence_token = wo.fence_token + 1
+                lease_expires_at_ms = now_ms + lease_sec * 1000
+
+                with _cursor(conn) as cur:
+                    cur.execute(
+                        f"UPDATE work_orders "
+                        f"SET status = {ph}, version = {ph}, fence_token = {ph}, "
+                        f"active_holder_id = {ph}, claimed_at_ms = {ph}, "
+                        f"lease_expires_at_ms = {ph}, updated_at_ms = {ph} "
+                        f"WHERE work_order_id = {ph}",
+                        (
+                            WorkOrderStatus.CLAIMED.value,
+                            new_version,
+                            new_fence_token,
+                            actor.actor_id,
+                            now_ms,
+                            lease_expires_at_ms,
+                            now_ms,
+                            wo_id,
+                        ),
+                    )
+
+                audit_payload: dict[str, Any] = {
+                    "lease_seconds": lease_sec,
+                    "lease_expires_at_ms": lease_expires_at_ms,
+                    "takeover": takeover,
+                }
+                if takeover:
+                    audit_payload["previous_holder_id"] = previous_holder_id
+                    audit_payload["previous_fence_token"] = previous_fence_token
+
+                self._insert_audit_event(
+                    conn,
+                    event_type=AuditEventType.WORK_ORDER_CLAIMED.value,
+                    work_order_id=wo_id,
+                    actor_id=actor.actor_id,
+                    version=new_version,
+                    fence_token=new_fence_token,
+                    payload=audit_payload,
+                    created_at_ms=now_ms,
+                )
+
+                updated_wo = WorkOrder(
+                    work_order_id=wo.work_order_id,
+                    title=wo.title,
+                    description=wo.description,
+                    payload=wo.payload,
+                    status=WorkOrderStatus.CLAIMED.value,
+                    version=new_version,
+                    fence_token=new_fence_token,
+                    created_by=wo.created_by,
+                    active_holder_id=actor.actor_id,
+                    claimed_at_ms=now_ms,
+                    lease_expires_at_ms=lease_expires_at_ms,
+                    latest_submission_rev=wo.latest_submission_rev,
+                    created_at_ms=wo.created_at_ms,
+                    updated_at_ms=now_ms,
+                )
+                lease = LeaseInfo(
+                    holder_id=actor.actor_id,
+                    fence_token=new_fence_token,
+                    claimed_at_ms=now_ms,
+                    lease_expires_at_ms=lease_expires_at_ms,
+                    status="ACTIVE",
+                    is_active=True,
+                    is_expired=False,
+                )
+                body = {"work_order": updated_wo.to_dict(), "lease": lease.to_dict()}
+
+                if idem_key is not None:
+                    self._insert_idempotency(
+                        conn,
+                        actor_id=actor.actor_id,
+                        action=action,
+                        idempotency_key=idem_key,
+                        request_hash=req_hash,
+                        response_status=200,
+                        response_body=body,
+                        created_at_ms=now_ms,
+                    )
+                return MutationResult(status_code=200, body=body, replayed=False)
+        except Exception as exc:
+            if (
+                idem_key_out is not None
+                and req_hash_out is not None
+                and self._is_unique_violation(exc)
+            ):
+                recovered = self._recover_idempotent_race(
+                    token=token,
+                    permission="work:claim",
+                    action=action,
+                    idempotency_key=idem_key_out,
+                    request_hash=req_hash_out,
+                )
+                if recovered is not None:
+                    return recovered
+            raise
+
+    def submit_work_order(
+        self,
+        token: str,
+        work_order_id: str,
+        *,
+        expected_version: int,
+        fence_token: int,
+        artifact_ref: str,
+        artifact_sha256: str,
+        test_evidence: dict[str, Any],
+        idempotency_key: str | None = None,
+    ) -> MutationResult:
+        action = MutationAction.SUBMIT_WORK_ORDER.value
+        ph = self._placeholder
+        idem_key_out: str | None = None
+        req_hash_out: str | None = None
+
+        try:
+            with self._transaction(write=True) as conn:
+                actor = self._authenticate_in_txn(conn, token)
+                self._require_permission(actor, "work:submit")
+
+                idem_key = validate_idempotency_key(idempotency_key)
+                wo_id = validate_non_empty_str(
+                    work_order_id, "work_order_id", max_length=128
+                )
+                exp_ver = validate_strict_int(
+                    expected_version, "expected_version", min_value=1
+                )
+                fence = validate_strict_int(fence_token, "fence_token", min_value=1)
+                art_ref = validate_non_empty_str(
+                    artifact_ref, "artifact_ref", max_length=2048
+                )
+                art_sha = validate_sha256(artifact_sha256, "artifact_sha256")
+                evidence = validate_payload_dict(
+                    test_evidence,
+                    "test_evidence",
+                    allow_none=False,
+                    allow_empty=False,
+                )
+
+                req_hash = hash_request(
+                    {
+                        "action": action,
+                        "work_order_id": wo_id,
+                        "expected_version": exp_ver,
+                        "fence_token": fence,
+                        "artifact_ref": art_ref,
+                        "artifact_sha256": art_sha,
+                        "test_evidence": evidence,
+                    }
+                )
+                idem_key_out = idem_key
+                req_hash_out = req_hash
+
+                if idem_key is not None:
+                    cached = self._lookup_idempotency(
+                        conn, actor.actor_id, action, idem_key, req_hash
+                    )
+                    if cached is not None:
+                        return cached
+
+                wo = self._load_work_order(conn, wo_id, for_update=True)
+
+                if idem_key is not None and self._row_lock_clause:
+                    cached = self._lookup_idempotency(
+                        conn, actor.actor_id, action, idem_key, req_hash
+                    )
+                    if cached is not None:
+                        return cached
+
+                if wo.status != WorkOrderStatus.CLAIMED.value:
+                    raise ConflictError(
+                        "INVALID_STATE",
+                        f"Work order '{wo_id}' cannot be submitted in status '{wo.status}'",
+                    )
+                if wo.version != exp_ver:
+                    raise ConflictError(
+                        "VERSION_CONFLICT",
+                        f"Expected version {exp_ver}, but current version is {wo.version}",
+                    )
+                if wo.fence_token != fence:
+                    raise ConflictError(
+                        "FENCE_TOKEN_MISMATCH",
+                        f"Expected fence_token {wo.fence_token}, got {fence}",
+                    )
+                if wo.active_holder_id != actor.actor_id:
+                    raise AuthorizationError(
+                        "NOT_LEASE_HOLDER",
+                        f"Actor '{actor.actor_id}' is not the active lease holder for work order '{wo_id}'",
+                    )
+
+                now_ms = self._now_ms()
+                if wo.lease_expires_at_ms is None or now_ms >= wo.lease_expires_at_ms:
+                    raise ConflictError(
+                        "LEASE_EXPIRED",
+                        f"Lease on work order '{wo_id}' has expired",
+                    )
+
+                submission_id = f"sub-{uuid.uuid4().hex}"
+                new_rev = wo.latest_submission_rev + 1
+                new_version = wo.version + 1
+
+                submission = Submission(
+                    submission_id=submission_id,
+                    work_order_id=wo_id,
+                    revision=new_rev,
+                    submitter_actor_id=actor.actor_id,
+                    fence_token=wo.fence_token,
+                    artifact_ref=art_ref,
+                    artifact_sha256=art_sha,
+                    test_evidence=evidence,
+                    created_at_ms=now_ms,
+                )
+
+                with _cursor(conn) as cur:
+                    cur.execute(
+                        f"INSERT INTO submissions "
+                        f"(submission_id, work_order_id, revision, submitter_actor_id, "
+                        f"fence_token, artifact_ref, artifact_sha256, test_evidence_json, "
+                        f"created_at_ms) "
+                        f"VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph})",
+                        (
+                            submission.submission_id,
+                            submission.work_order_id,
+                            submission.revision,
+                            submission.submitter_actor_id,
+                            submission.fence_token,
+                            submission.artifact_ref,
+                            submission.artifact_sha256,
+                            canonical_json(submission.test_evidence),
+                            submission.created_at_ms,
+                        ),
+                    )
+                    cur.execute(
+                        f"UPDATE work_orders "
+                        f"SET status = {ph}, version = {ph}, active_holder_id = NULL, "
+                        f"claimed_at_ms = NULL, lease_expires_at_ms = NULL, "
+                        f"latest_submission_rev = {ph}, updated_at_ms = {ph} "
+                        f"WHERE work_order_id = {ph}",
+                        (
+                            WorkOrderStatus.SUBMITTED.value,
+                            new_version,
+                            new_rev,
+                            now_ms,
+                            wo_id,
+                        ),
+                    )
+
+                self._insert_audit_event(
+                    conn,
+                    event_type=AuditEventType.WORK_ORDER_SUBMITTED.value,
+                    work_order_id=wo_id,
+                    actor_id=actor.actor_id,
+                    version=new_version,
+                    fence_token=wo.fence_token,
+                    payload={
+                        "submission_id": submission.submission_id,
+                        "revision": submission.revision,
+                        "artifact_ref": submission.artifact_ref,
+                        "artifact_sha256": submission.artifact_sha256,
+                    },
+                    created_at_ms=now_ms,
+                )
+
+                updated_wo = WorkOrder(
+                    work_order_id=wo.work_order_id,
+                    title=wo.title,
+                    description=wo.description,
+                    payload=wo.payload,
+                    status=WorkOrderStatus.SUBMITTED.value,
+                    version=new_version,
+                    fence_token=wo.fence_token,
+                    created_by=wo.created_by,
+                    active_holder_id=None,
+                    claimed_at_ms=None,
+                    lease_expires_at_ms=None,
+                    latest_submission_rev=new_rev,
+                    created_at_ms=wo.created_at_ms,
+                    updated_at_ms=now_ms,
+                )
+                body = {
+                    "work_order": updated_wo.to_dict(),
+                    "submission": submission.to_dict(),
+                }
+
+                if idem_key is not None:
+                    self._insert_idempotency(
+                        conn,
+                        actor_id=actor.actor_id,
+                        action=action,
+                        idempotency_key=idem_key,
+                        request_hash=req_hash,
+                        response_status=201,
+                        response_body=body,
+                        created_at_ms=now_ms,
+                    )
+                return MutationResult(status_code=201, body=body, replayed=False)
+        except Exception as exc:
+            if (
+                idem_key_out is not None
+                and req_hash_out is not None
+                and self._is_unique_violation(exc)
+            ):
+                recovered = self._recover_idempotent_race(
+                    token=token,
+                    permission="work:submit",
+                    action=action,
+                    idempotency_key=idem_key_out,
+                    request_hash=req_hash_out,
+                )
+                if recovered is not None:
+                    return recovered
+            raise
+
+    def review_work_order(
+        self,
+        token: str,
+        work_order_id: str,
+        *,
+        expected_version: int,
+        submission_revision: int,
+        artifact_sha256: str,
+        verdict: str,
+        notes: str = "",
+        idempotency_key: str | None = None,
+    ) -> MutationResult:
+        action = MutationAction.REVIEW_WORK_ORDER.value
+        ph = self._placeholder
+        idem_key_out: str | None = None
+        req_hash_out: str | None = None
+
+        try:
+            with self._transaction(write=True) as conn:
+                # Fresh DB authentication & permission check ALWAYS runs before idempotency replay.
+                actor = self._authenticate_in_txn(conn, token)
+                self._require_permission(actor, "work:review")
+
+                idem_key = validate_idempotency_key(idempotency_key)
+                wo_id = validate_non_empty_str(
+                    work_order_id, "work_order_id", max_length=128
+                )
+                exp_ver = validate_strict_int(
+                    expected_version, "expected_version", min_value=1
+                )
+                sub_rev = validate_strict_int(
+                    submission_revision, "submission_revision", min_value=1
+                )
+                art_sha = validate_sha256(artifact_sha256, "artifact_sha256")
+                valid_verdict = validate_verdict(verdict)
+                valid_notes = validate_optional_str(notes, "notes", max_length=10_000)
+
+                req_hash = hash_request(
+                    {
+                        "action": action,
+                        "work_order_id": wo_id,
+                        "expected_version": exp_ver,
+                        "submission_revision": sub_rev,
+                        "artifact_sha256": art_sha,
+                        "verdict": valid_verdict,
+                        "notes": valid_notes,
+                    }
+                )
+                idem_key_out = idem_key
+                req_hash_out = req_hash
+
+                if idem_key is not None:
+                    cached = self._lookup_idempotency(
+                        conn, actor.actor_id, action, idem_key, req_hash
+                    )
+                    if cached is not None:
+                        return cached
+
+                wo = self._load_work_order(conn, wo_id, for_update=True)
+
+                if idem_key is not None and self._row_lock_clause:
+                    cached = self._lookup_idempotency(
+                        conn, actor.actor_id, action, idem_key, req_hash
+                    )
+                    if cached is not None:
+                        return cached
+
+                if wo.status != WorkOrderStatus.SUBMITTED.value:
+                    raise ConflictError(
+                        "INVALID_STATE",
+                        f"Work order '{wo_id}' cannot be reviewed in status '{wo.status}'",
+                    )
+
+                with _cursor(conn) as cur:
+                    cur.execute(
+                        f"SELECT submission_id, work_order_id, revision, submitter_actor_id, "
+                        f"fence_token, artifact_ref, artifact_sha256, test_evidence_json, "
+                        f"created_at_ms "
+                        f"FROM submissions "
+                        f"WHERE work_order_id = {ph} AND revision = {ph}",
+                        (wo_id, wo.latest_submission_rev),
+                    )
+                    sub_row = _fetchone_dict(cur)
+
+                if sub_row is None:
+                    raise ConflictError(
+                        "INVALID_STATE",
+                        f"Latest submission revision {wo.latest_submission_rev} not found for '{wo_id}'",
+                    )
+                latest_sub = self._row_to_submission(sub_row)
+
+                if latest_sub.submitter_actor_id == actor.actor_id:
+                    raise AuthorizationError(
+                        "SELF_REVIEW_FORBIDDEN",
+                        f"Actor '{actor.actor_id}' cannot review their own submission",
+                    )
+                if wo.version != exp_ver:
+                    raise ConflictError(
+                        "VERSION_CONFLICT",
+                        f"Expected version {exp_ver}, but current version is {wo.version}",
+                    )
+                if sub_rev != wo.latest_submission_rev:
+                    raise ConflictError(
+                        "SUBMISSION_REVISION_MISMATCH",
+                        f"Expected submission_revision {wo.latest_submission_rev}, got {sub_rev}",
+                    )
+                if art_sha != latest_sub.artifact_sha256:
+                    raise ConflictError(
+                        "ARTIFACT_SHA256_MISMATCH",
+                        "Review artifact_sha256 does not match submitted artifact_sha256",
+                    )
+
+                now_ms = self._now_ms()
+                review_id = f"rev-{uuid.uuid4().hex}"
+                new_status = (
+                    WorkOrderStatus.APPROVED.value
+                    if valid_verdict == ReviewVerdict.APPROVE.value
+                    else WorkOrderStatus.CHANGES_REQUESTED.value
+                )
+                new_version = wo.version + 1
+
+                review = Review(
+                    review_id=review_id,
+                    work_order_id=wo_id,
+                    submission_revision=sub_rev,
+                    artifact_sha256=art_sha,
+                    reviewer_actor_id=actor.actor_id,
+                    verdict=valid_verdict,
+                    notes=valid_notes,
+                    created_at_ms=now_ms,
+                )
+
+                with _cursor(conn) as cur:
+                    cur.execute(
+                        f"INSERT INTO reviews "
+                        f"(review_id, work_order_id, submission_revision, artifact_sha256, "
+                        f"reviewer_actor_id, verdict, notes, created_at_ms) "
+                        f"VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph})",
+                        (
+                            review.review_id,
+                            review.work_order_id,
+                            review.submission_revision,
+                            review.artifact_sha256,
+                            review.reviewer_actor_id,
+                            review.verdict,
+                            review.notes,
+                            review.created_at_ms,
+                        ),
+                    )
+                    cur.execute(
+                        f"UPDATE work_orders "
+                        f"SET status = {ph}, version = {ph}, updated_at_ms = {ph} "
+                        f"WHERE work_order_id = {ph}",
+                        (new_status, new_version, now_ms, wo_id),
+                    )
+
+                self._insert_audit_event(
+                    conn,
+                    event_type=AuditEventType.WORK_ORDER_REVIEWED.value,
+                    work_order_id=wo_id,
+                    actor_id=actor.actor_id,
+                    version=new_version,
+                    fence_token=wo.fence_token,
+                    payload={
+                        "review_id": review.review_id,
+                        "submission_revision": review.submission_revision,
+                        "artifact_sha256": review.artifact_sha256,
+                        "verdict": review.verdict,
+                    },
+                    created_at_ms=now_ms,
+                )
+
+                updated_wo = WorkOrder(
+                    work_order_id=wo.work_order_id,
+                    title=wo.title,
+                    description=wo.description,
+                    payload=wo.payload,
+                    status=new_status,
+                    version=new_version,
+                    fence_token=wo.fence_token,
+                    created_by=wo.created_by,
+                    active_holder_id=None,
+                    claimed_at_ms=None,
+                    lease_expires_at_ms=None,
+                    latest_submission_rev=wo.latest_submission_rev,
+                    created_at_ms=wo.created_at_ms,
+                    updated_at_ms=now_ms,
+                )
+                body = {
+                    "work_order": updated_wo.to_dict(),
+                    "review": review.to_dict(),
+                }
+
+                if idem_key is not None:
+                    self._insert_idempotency(
+                        conn,
+                        actor_id=actor.actor_id,
+                        action=action,
+                        idempotency_key=idem_key,
+                        request_hash=req_hash,
+                        response_status=201,
+                        response_body=body,
+                        created_at_ms=now_ms,
+                    )
+                return MutationResult(status_code=201, body=body, replayed=False)
+        except Exception as exc:
+            if (
+                idem_key_out is not None
+                and req_hash_out is not None
+                and self._is_unique_violation(exc)
+            ):
+                recovered = self._recover_idempotent_race(
+                    token=token,
+                    permission="work:review",
+                    action=action,
+                    idempotency_key=idem_key_out,
+                    request_hash=req_hash_out,
+                )
+                if recovered is not None:
+                    return recovered
+            raise
+
+
+class SqliteStore(AuthorityStore):
+    """SQLite-backed AuthorityStore with WAL, synchronous=FULL, and BEGIN IMMEDIATE."""
+
+    _placeholder = "?"
+    _row_lock_clause = ""
+    _audit_seq_column_ddl = "INTEGER PRIMARY KEY AUTOINCREMENT"
+
+    def __init__(
+        self,
+        dsn: str | os.PathLike[str],
+        *,
+        clock_fn: ClockFn | None = None,
+        init_schema: bool = True,
+    ) -> None:
+        super().__init__(clock_fn=clock_fn)
+        raw_path = _normalize_sqlite_path(dsn)
+        self._is_memory = raw_path == ":memory:"
+        self._path = raw_path if self._is_memory else str(Path(raw_path).resolve())
+        self._mem_lock = threading.RLock()
+        self._mem_conn: sqlite3.Connection | None = None
+
+        if not self._is_memory:
+            parent = Path(self._path).parent
+            if str(parent) not in ("", "."):
+                parent.mkdir(parents=True, exist_ok=True)
+        else:
+            self._mem_conn = self._open_raw_connection()
+
+        if init_schema:
+            self.init_schema()
+
+    @property
+    def backend(self) -> str:
+        return "sqlite"
+
+    @property
+    def path(self) -> str:
+        return self._path
+
+    def _open_raw_connection(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(
+            self._path,
+            timeout=_SQLITE_BUSY_TIMEOUT_MS / 1000.0,
+            isolation_level=None,
+            check_same_thread=False,
+        )
+        conn.execute(f"PRAGMA busy_timeout = {_SQLITE_BUSY_TIMEOUT_MS}")
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA synchronous = FULL")
+        return conn
+
+    def _enable_wal(self) -> None:
+        if self._is_memory:
+            return
+        for attempt in range(_SQLITE_MAX_LOCK_RETRIES):
+            conn = self._open_raw_connection()
+            try:
+                conn.execute("PRAGMA journal_mode = WAL")
+                return
+            except sqlite3.OperationalError as exc:
+                if _is_sqlite_busy_error(exc) and attempt + 1 < _SQLITE_MAX_LOCK_RETRIES:
+                    time.sleep(0.005 + random.random() * 0.015)
+                    continue
+                raise
+            finally:
+                conn.close()
+
+    def init_schema(self) -> None:
+        self._enable_wal()
+        super().init_schema()
+
+    @contextmanager
+    def _transaction(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
+        begin_sql = "BEGIN IMMEDIATE" if write else "BEGIN"
+
+        if self._is_memory:
+            with self._mem_lock:
+                if self._mem_conn is None:
+                    raise RuntimeError("SqliteStore (:memory:) has been closed")
+                conn = self._mem_conn
+                conn.execute(begin_sql)
+                try:
+                    yield conn
+                    conn.execute("COMMIT")
+                except BaseException:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
+                    raise
+            return
+
+        conn = self._open_raw_connection()
+        try:
+            for attempt in range(_SQLITE_MAX_LOCK_RETRIES):
+                try:
+                    conn.execute(begin_sql)
+                    break
+                except sqlite3.OperationalError as exc:
+                    if _is_sqlite_busy_error(exc) and attempt + 1 < _SQLITE_MAX_LOCK_RETRIES:
+                        time.sleep(0.005 + random.random() * 0.020)
+                        continue
+                    raise
+            try:
+                yield conn
+                conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+        finally:
+            conn.close()
+
+    def _is_unique_violation(self, exc: BaseException) -> bool:
+        if not isinstance(exc, sqlite3.IntegrityError):
+            return False
+        errcode = getattr(exc, "sqlite_errorcode", None)
+        if errcode in (1555, 2067):  # SQLITE_CONSTRAINT_PRIMARYKEY / UNIQUE
+            return True
+        msg = str(exc).lower()
+        return "unique constraint failed" in msg or "primary key" in msg
+
+    def close(self) -> None:
+        with self._mem_lock:
+            if self._mem_conn is not None:
+                self._mem_conn.close()
+                self._mem_conn = None
+
+
+class PostgresStore(AuthorityStore):
+    """PostgreSQL-backed AuthorityStore with lazy psycopg/psycopg2 loading & FOR UPDATE."""
+
+    _placeholder = "%s"
+    _row_lock_clause = " FOR UPDATE"
+    _audit_seq_column_ddl = "BIGSERIAL PRIMARY KEY"
+
+    def __init__(
+        self,
+        dsn: str,
+        *,
+        clock_fn: ClockFn | None = None,
+        init_schema: bool = True,
+        connect_fn: ConnectFn | None = None,
+    ) -> None:
+        super().__init__(clock_fn=clock_fn)
+        if not isinstance(dsn, str) or not dsn.strip():
+            raise ValueError("PostgreSQL DSN must be a non-empty string")
+        self._dsn = dsn
+        self._connect_fn = connect_fn
+        if init_schema:
+            self.init_schema()
+
+    @property
+    def backend(self) -> str:
+        return "postgres"
+
+    @property
+    def dsn(self) -> str:
+        return self._dsn
+
+    def _resolve_connect(self) -> ConnectFn:
+        if self._connect_fn is None:
+            self._connect_fn = _load_postgres_connect()
+        return self._connect_fn
+
+    @contextmanager
+    def _transaction(self, *, write: bool = False) -> Iterator[Any]:
+        connect = self._resolve_connect()
+        conn = connect(self._dsn)
+        try:
+            if getattr(conn, "autocommit", True) is not False:
+                conn.autocommit = False
+            try:
+                with _cursor(conn) as cur:
+                    if write:
+                        cur.execute(
+                            "SET TRANSACTION ISOLATION LEVEL READ COMMITTED READ WRITE"
+                        )
+                        cur.execute(
+                            "SELECT pg_advisory_xact_lock(%s, hashtext(COALESCE(current_schema(), '')))",
+                            (_PG_AUTHORITY_LOCK_NAMESPACE,),
+                        )
+                        cur.fetchone()
+                    else:
+                        cur.execute(
+                            "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"
+                        )
+                yield conn
+                conn.commit()
+            except BaseException:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                raise
+        finally:
+            close_fn = getattr(conn, "close", None)
+            if callable(close_fn):
+                close_fn()
+
+    def _is_unique_violation(self, exc: BaseException) -> bool:
+        return (
+            getattr(exc, "sqlstate", None) == "23505"
+            or getattr(exc, "pgcode", None) == "23505"
+        )
+
+
+def open_store(
+    dsn: str | os.PathLike[str],
+    *,
+    clock_fn: ClockFn | None = None,
+    init_schema: bool = True,
+) -> AuthorityStore:
+    """Open a SqliteStore or PostgresStore based on DSN scheme."""
+    raw = os.fspath(dsn)
+    if not isinstance(raw, str):
+        raise ValueError("Store DSN must be a string or path")
+    scheme = _extract_uri_scheme(raw)
+    if scheme is not None:
+        if scheme in ("postgres", "postgresql"):
+            return PostgresStore(raw, clock_fn=clock_fn, init_schema=init_schema)
+        if scheme == "sqlite":
+            return SqliteStore(raw, clock_fn=clock_fn, init_schema=init_schema)
+        raise ValueError(
+            f"Unsupported DSN URI scheme '{scheme}'; "
+            "expected 'sqlite://', 'postgres://', 'postgresql://', or a local SQLite path"
+        )
+    return SqliteStore(raw, clock_fn=clock_fn, init_schema=init_schema)

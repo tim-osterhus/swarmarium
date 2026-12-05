@@ -1,0 +1,346 @@
+"""Stdlib HTTP v1 client for Swarmarium core authority."""
+
+from __future__ import annotations
+
+import http.client
+import json
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any
+
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+class SwarmariumAPIError(Exception):
+    """Structured error raised when an HTTP v1 API call fails."""
+
+    def __init__(
+        self,
+        status_code: int,
+        code: str,
+        message: str,
+        body: Any = None,
+    ) -> None:
+        self.status_code = status_code
+        self.code = code
+        self.message = message
+        self.body = body
+        super().__init__(f"HTTP {status_code} [{code}]: {message}")
+
+    def to_error_envelope(self) -> dict[str, Any]:
+        return {
+            "error": {
+                "code": self.code,
+                "message": self.message,
+                "status_code": self.status_code,
+            }
+        }
+
+
+class SwarmariumClient:
+    """Stdlib urllib.request client using fresh HTTP connections per request."""
+
+    def __init__(
+        self,
+        base_url: str,
+        token: str | None = None,
+        timeout: float = 30.0,
+    ) -> None:
+        if not isinstance(base_url, str) or not base_url.strip():
+            raise ValueError("base_url must be a non-empty string")
+        self.base_url = base_url.strip().rstrip("/")
+        parsed = urllib.parse.urlsplit(self.base_url)
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+            raise ValueError(
+                "base_url must use http:// or https:// with a valid host"
+            )
+        self.token = token
+        self.timeout = timeout
+        host = (parsed.hostname or "").lower()
+        if host in _LOOPBACK_HOSTS:
+            self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        else:
+            self._opener = urllib.request.build_opener()
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        query: dict[str, Any] | None = None,
+        body: dict[str, Any] | None = None,
+        idempotency_key: str | None = None,
+        token: str | None = None,
+        include_auth: bool = True,
+        extra_headers: dict[str, str] | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        """Execute an HTTP request and return (status_code, parsed_json_dict)."""
+        norm_path = path if path.startswith("/") else f"/{path}"
+        url = f"{self.base_url}{norm_path}"
+
+        if query:
+            encoded_pairs: list[tuple[str, str]] = []
+            for key, val in query.items():
+                if val is None:
+                    continue
+                if isinstance(val, bool):
+                    encoded_pairs.append((key, "true" if val else "false"))
+                else:
+                    encoded_pairs.append((key, str(val)))
+            if encoded_pairs:
+                url = f"{url}?{urllib.parse.urlencode(encoded_pairs)}"
+
+        headers: dict[str, str] = {
+            "Accept": "application/json",
+            "Connection": "close",
+        }
+
+        if include_auth:
+            effective_token = self.token if token is None else token
+            if effective_token is not None:
+                headers["Authorization"] = f"Bearer {effective_token}"
+
+        if idempotency_key is not None:
+            headers["Idempotency-Key"] = idempotency_key
+
+        data: bytes | None = None
+        if body is not None:
+            data = json.dumps(
+                body,
+                separators=(",", ":"),
+                ensure_ascii=False,
+            ).encode("utf-8")
+            headers["Content-Type"] = "application/json; charset=utf-8"
+
+        if extra_headers:
+            headers.update(extra_headers)
+
+        req = urllib.request.Request(
+            url,
+            data=data,
+            headers=headers,
+            method=method.upper(),
+        )
+
+        try:
+            with self._opener.open(req, timeout=self.timeout) as resp:
+                status_code = int(resp.status)
+                raw = resp.read()
+        except urllib.error.HTTPError as exc:
+            status_code = int(exc.code)
+            raw = b""
+            try:
+                raw = exc.read()
+            except (TimeoutError, OSError, http.client.HTTPException):
+                raw = b""
+            finally:
+                exc.close()
+            parsed_body: Any = None
+            code = "HTTP_ERROR"
+            message = str(exc.reason or f"HTTP {status_code}")
+            if raw:
+                text = raw.decode("utf-8", errors="replace")
+                try:
+                    parsed_body = json.loads(text)
+                except ValueError:
+                    parsed_body = text
+                if isinstance(parsed_body, dict) and isinstance(parsed_body.get("error"), dict):
+                    err = parsed_body["error"]
+                    if isinstance(err.get("code"), str):
+                        code = err["code"]
+                    if isinstance(err.get("message"), str):
+                        message = err["message"]
+            raise SwarmariumAPIError(status_code, code, message, body=parsed_body) from None
+        except urllib.error.URLError as exc:
+            raise SwarmariumAPIError(
+                0,
+                "CONNECTION_ERROR",
+                f"Failed to connect to {self.base_url}: {exc.reason}",
+                body=None,
+            ) from None
+        except (TimeoutError, OSError, http.client.HTTPException) as exc:
+            raise SwarmariumAPIError(
+                0,
+                "CONNECTION_ERROR",
+                f"HTTP request to {self.base_url} failed: {exc}",
+                body=None,
+            ) from None
+
+        text = raw.decode("utf-8") if raw else "{}"
+        try:
+            parsed = json.loads(text)
+        except ValueError as exc:
+            raise SwarmariumAPIError(
+                status_code,
+                "INVALID_RESPONSE",
+                f"Server returned non-JSON response: {exc}",
+                body=text,
+            ) from None
+        if not isinstance(parsed, dict):
+            raise SwarmariumAPIError(
+                status_code,
+                "INVALID_RESPONSE",
+                "Server returned non-object JSON response",
+                body=parsed,
+            )
+        return status_code, parsed
+
+    def health(self) -> dict[str, Any]:
+        _, body = self.request("GET", "/v1/health", include_auth=False)
+        return body
+
+    def me(self) -> dict[str, Any]:
+        _, body = self.request("GET", "/v1/me")
+        return body
+
+    def create_work_order(
+        self,
+        title: str,
+        *,
+        description: str = "",
+        payload: dict[str, Any] | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        req_body: dict[str, Any] = {
+            "title": title,
+            "description": description,
+        }
+        if payload is not None:
+            req_body["payload"] = payload
+        _, body = self.request(
+            "POST",
+            "/v1/work-orders",
+            body=req_body,
+            idempotency_key=idempotency_key,
+        )
+        return body
+
+    def list_work_orders(
+        self,
+        *,
+        status: str | None = None,
+        available: bool | None = None,
+        limit: int | None = None,
+    ) -> dict[str, Any]:
+        _, body = self.request(
+            "GET",
+            "/v1/work-orders",
+            query={
+                "status": status,
+                "available": available,
+                "limit": limit,
+            },
+        )
+        return body
+
+    def get_work_order(self, work_order_id: str) -> dict[str, Any]:
+        encoded_id = urllib.parse.quote(work_order_id, safe="")
+        _, body = self.request("GET", f"/v1/work-orders/{encoded_id}")
+        return body
+
+    def claim_work_order(
+        self,
+        work_order_id: str,
+        expected_version: int,
+        *,
+        lease_seconds: int = 300,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        encoded_id = urllib.parse.quote(work_order_id, safe="")
+        _, body = self.request(
+            "POST",
+            f"/v1/work-orders/{encoded_id}/claim",
+            body={
+                "expected_version": expected_version,
+                "lease_seconds": lease_seconds,
+            },
+            idempotency_key=idempotency_key,
+        )
+        return body
+
+    def submit_work_order(
+        self,
+        work_order_id: str,
+        expected_version: int,
+        fence_token: int,
+        artifact_ref: str,
+        artifact_sha256: str,
+        test_evidence: dict[str, Any],
+        *,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        encoded_id = urllib.parse.quote(work_order_id, safe="")
+        _, body = self.request(
+            "POST",
+            f"/v1/work-orders/{encoded_id}/submit",
+            body={
+                "expected_version": expected_version,
+                "fence_token": fence_token,
+                "artifact_ref": artifact_ref,
+                "artifact_sha256": artifact_sha256,
+                "test_evidence": test_evidence,
+            },
+            idempotency_key=idempotency_key,
+        )
+        return body
+
+    def review_work_order(
+        self,
+        work_order_id: str,
+        expected_version: int,
+        submission_revision: int,
+        artifact_sha256: str,
+        verdict: str,
+        *,
+        notes: str = "",
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        encoded_id = urllib.parse.quote(work_order_id, safe="")
+        _, body = self.request(
+            "POST",
+            f"/v1/work-orders/{encoded_id}/review",
+            body={
+                "expected_version": expected_version,
+                "submission_revision": submission_revision,
+                "artifact_sha256": artifact_sha256,
+                "verdict": verdict,
+                "notes": notes,
+            },
+            idempotency_key=idempotency_key,
+        )
+        return body
+
+    def get_work_order_audit(
+        self,
+        work_order_id: str,
+        *,
+        after_seq: int | None = None,
+        limit: int | None = None,
+    ) -> dict[str, Any]:
+        encoded_id = urllib.parse.quote(work_order_id, safe="")
+        _, body = self.request(
+            "GET",
+            f"/v1/work-orders/{encoded_id}/audit",
+            query={
+                "after_seq": after_seq,
+                "limit": limit,
+            },
+        )
+        return body
+
+    def get_audit(
+        self,
+        *,
+        after_seq: int | None = None,
+        limit: int | None = None,
+    ) -> dict[str, Any]:
+        _, body = self.request(
+            "GET",
+            "/v1/audit",
+            query={
+                "after_seq": after_seq,
+                "limit": limit,
+            },
+        )
+        return body

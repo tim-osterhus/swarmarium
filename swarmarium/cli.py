@@ -1,0 +1,588 @@
+"""Stdlib CLI for Swarmarium core v1.0 authority."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import sys
+from typing import Any, NoReturn, Sequence
+
+from swarmarium.client import SwarmariumAPIError, SwarmariumClient
+from swarmarium.http_api import (
+    DEFAULT_HOST,
+    DEFAULT_PORT,
+    create_server,
+    serve_until_stopped,
+)
+from swarmarium.models import (
+    StrictJSONDecodeError,
+    SwarmariumError,
+    parse_strict_json_object,
+)
+from swarmarium.store import open_store
+
+DEFAULT_DSN = "swarmarium.db"
+DEFAULT_URL = "http://127.0.0.1:8000"
+DEFAULT_TIMEOUT = 30.0
+TEST_ACTORS_WARNING = (
+    "Disposable local/test actors only; do not use these tokens in production."
+)
+
+_UNSET = object()
+
+
+class _CLIUsageError(Exception):
+    """Raised on CLI argument or JSON flag errors."""
+
+    def __init__(self, code: str, message: str, exit_code: int = 2) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.exit_code = exit_code
+
+
+class _JsonArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser that reports usage errors cleanly via _CLIUsageError."""
+
+    def error(self, message: str) -> NoReturn:
+        raise _CLIUsageError("CLI_USAGE_ERROR", message, exit_code=2)
+
+
+def _emit_stdout_json(payload: dict[str, Any], *, compact: bool = False) -> None:
+    if compact:
+        text = json.dumps(payload, separators=(",", ":"), ensure_ascii=True)
+    else:
+        text = json.dumps(payload, indent=2, ensure_ascii=True)
+    sys.stdout.write(text + "\n")
+    sys.stdout.flush()
+
+
+def _emit_stderr_error(
+    code: str,
+    message: str,
+    *,
+    status_code: int | None = None,
+) -> None:
+    err: dict[str, Any] = {"code": code, "message": message}
+    if status_code is not None:
+        err["status_code"] = status_code
+    sys.stderr.write(json.dumps({"error": err}, separators=(",", ":"), ensure_ascii=True) + "\n")
+    sys.stderr.flush()
+
+
+def _parse_json_object_arg(flag_name: str, raw: str) -> dict[str, Any]:
+    try:
+        return parse_strict_json_object(raw)
+    except StrictJSONDecodeError as exc:
+        if exc.kind == "not_object":
+            raise _CLIUsageError(
+                "INVALID_JSON",
+                f"{flag_name} must be a JSON object",
+                exit_code=2,
+            ) from exc
+        raise _CLIUsageError(
+            "INVALID_JSON",
+            f"Invalid JSON for {flag_name}: {exc}",
+            exit_code=2,
+        ) from exc
+
+
+def _parse_available_arg(raw: str | None) -> bool | None:
+    if raw is None:
+        return None
+    lowered = raw.strip().lower()
+    if lowered == "true":
+        return True
+    if lowered == "false":
+        return False
+    raise _CLIUsageError(
+        "CLI_USAGE_ERROR",
+        f"--available must be 'true' or 'false' (got {raw!r})",
+        exit_code=2,
+    )
+
+
+def _resolve_dsn(args: argparse.Namespace) -> str:
+    cli_dsn = getattr(args, "dsn", _UNSET)
+    if cli_dsn is not _UNSET and cli_dsn is not None:
+        return str(cli_dsn)
+    env_dsn = os.environ.get("SWARMARIUM_DSN") or os.environ.get("SWARMARIUM_DB")
+    if env_dsn:
+        return env_dsn
+    return DEFAULT_DSN
+
+
+def _resolve_client(args: argparse.Namespace) -> SwarmariumClient:
+    cli_url = getattr(args, "url", _UNSET)
+    if cli_url is not _UNSET:
+        url = str(cli_url)
+    else:
+        url = os.environ.get("SWARMARIUM_URL") or DEFAULT_URL
+
+    cli_token = getattr(args, "token", _UNSET)
+    if cli_token is not _UNSET:
+        token: str | None = str(cli_token)
+    else:
+        token = os.environ.get("SWARMARIUM_TOKEN")
+
+    cli_timeout = getattr(args, "timeout", _UNSET)
+    timeout = float(cli_timeout) if cli_timeout is not _UNSET else DEFAULT_TIMEOUT
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise _CLIUsageError(
+            "CLI_USAGE_ERROR",
+            "--timeout must be a finite number > 0",
+            exit_code=2,
+        )
+
+    try:
+        return SwarmariumClient(base_url=url, token=token, timeout=timeout)
+    except ValueError as exc:
+        raise _CLIUsageError("CLI_USAGE_ERROR", str(exc), exit_code=2) from exc
+
+
+def _add_api_client_flags(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--url",
+        default=argparse.SUPPRESS,
+        help=f"Swarmarium API base URL (env: SWARMARIUM_URL, default: {DEFAULT_URL})",
+    )
+    parser.add_argument(
+        "--token",
+        default=argparse.SUPPRESS,
+        help="Bearer token (env: SWARMARIUM_TOKEN)",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=argparse.SUPPRESS,
+        help=f"HTTP request timeout in seconds (default: {DEFAULT_TIMEOUT})",
+    )
+
+
+def _add_idempotency_flag(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--idempotency-key",
+        dest="idempotency_key",
+        default=None,
+        help="Optional Idempotency-Key header for safe retries",
+    )
+
+
+def _add_dsn_flags(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--dsn",
+        "--db",
+        dest="dsn",
+        default=argparse.SUPPRESS,
+        help=f"SQLite file path or PostgreSQL DSN (env: SWARMARIUM_DSN / SWARMARIUM_DB, default: {DEFAULT_DSN})",
+    )
+
+
+def build_parser() -> _JsonArgumentParser:
+    root = _JsonArgumentParser(
+        prog="swarmarium",
+        description="Swarmarium core v1.0 explicit-pull authority CLI.",
+    )
+    _add_api_client_flags(root)
+
+    api_parent = _JsonArgumentParser(add_help=False)
+    _add_api_client_flags(api_parent)
+
+    subparsers = root.add_subparsers(dest="command", required=True)
+
+    # seed-test-actors
+    p_seed = subparsers.add_parser(
+        "seed-test-actors",
+        help="Seed disposable local/test actors directly into SQLite or PostgreSQL.",
+    )
+    _add_dsn_flags(p_seed)
+    p_seed.add_argument(
+        "--overwrite",
+        action="store_true",
+        default=False,
+        help="Overwrite existing default test actors if already present.",
+    )
+
+    # serve
+    p_serve = subparsers.add_parser(
+        "serve",
+        help="Run the Swarmarium HTTP v1 localhost server.",
+    )
+    _add_dsn_flags(p_serve)
+    p_serve.add_argument(
+        "--host",
+        default=DEFAULT_HOST,
+        help=f"Bind host (default: {DEFAULT_HOST})",
+    )
+    p_serve.add_argument(
+        "--port",
+        type=int,
+        default=DEFAULT_PORT,
+        help=f"Bind port (0 for ephemeral port; default: {DEFAULT_PORT})",
+    )
+    p_serve.add_argument(
+        "--seed-test-actors",
+        action="store_true",
+        default=False,
+        help="Seed disposable test actors on startup before listening.",
+    )
+    p_serve.add_argument(
+        "--quiet",
+        action="store_true",
+        default=False,
+        help="Suppress HTTP access logs on stderr.",
+    )
+
+    # health
+    subparsers.add_parser(
+        "health",
+        parents=[api_parent],
+        help="Check server health (GET /v1/health).",
+    )
+
+    # me
+    subparsers.add_parser(
+        "me",
+        parents=[api_parent],
+        help="Show authenticated actor identity and permissions (GET /v1/me).",
+    )
+
+    # create
+    p_create = subparsers.add_parser(
+        "create",
+        parents=[api_parent],
+        help="Create a new work order (POST /v1/work-orders).",
+    )
+    _add_idempotency_flag(p_create)
+    p_create.add_argument("--title", required=True, help="Work order title.")
+    p_create.add_argument("--description", default="", help="Work order description.")
+    p_create.add_argument(
+        "--payload",
+        default=None,
+        help="Optional JSON object payload.",
+    )
+
+    # pull
+    p_pull = subparsers.add_parser(
+        "pull",
+        parents=[api_parent],
+        help="Explicitly pull work orders (GET /v1/work-orders).",
+    )
+    p_pull.add_argument("--status", default=None, help="Filter by work order status.")
+    p_pull.add_argument(
+        "--available",
+        nargs="?",
+        const="true",
+        default=None,
+        help="Filter by claimability ('true' or 'false'; bare --available means true).",
+    )
+    p_pull.add_argument("--limit", type=int, default=None, help="Maximum rows to return.")
+
+    # get
+    p_get = subparsers.add_parser(
+        "get",
+        parents=[api_parent],
+        help="Pull a single work order with lease, submissions, and reviews.",
+    )
+    p_get.add_argument("work_order_id", help="Work order ID.")
+
+    # claim
+    p_claim = subparsers.add_parser(
+        "claim",
+        parents=[api_parent],
+        help="Claim a work order with optimistic version check.",
+    )
+    _add_idempotency_flag(p_claim)
+    p_claim.add_argument("work_order_id", help="Work order ID.")
+    p_claim.add_argument(
+        "--expected-version",
+        type=int,
+        required=True,
+        help="Expected current work order version.",
+    )
+    p_claim.add_argument(
+        "--lease-seconds",
+        type=int,
+        default=300,
+        help="Lease duration in seconds (default: 300).",
+    )
+
+    # submit
+    p_submit = subparsers.add_parser(
+        "submit",
+        parents=[api_parent],
+        help="Submit an immutable artifact revision for a claimed work order.",
+    )
+    _add_idempotency_flag(p_submit)
+    p_submit.add_argument("work_order_id", help="Work order ID.")
+    p_submit.add_argument(
+        "--expected-version",
+        type=int,
+        required=True,
+        help="Expected current work order version.",
+    )
+    p_submit.add_argument(
+        "--fence-token",
+        type=int,
+        required=True,
+        help="Active monotonic fence token from claim.",
+    )
+    p_submit.add_argument(
+        "--artifact-ref",
+        required=True,
+        help="Non-empty artifact reference.",
+    )
+    p_submit.add_argument(
+        "--artifact-sha256",
+        required=True,
+        help="64-character lowercase hex SHA-256 digest of artifact.",
+    )
+    p_submit.add_argument(
+        "--test-evidence",
+        required=True,
+        help="Structured JSON object containing test evidence.",
+    )
+
+    # review
+    p_review = subparsers.add_parser(
+        "review",
+        parents=[api_parent],
+        help="Record an independent review verdict for a submitted work order.",
+    )
+    _add_idempotency_flag(p_review)
+    p_review.add_argument("work_order_id", help="Work order ID.")
+    p_review.add_argument(
+        "--expected-version",
+        type=int,
+        required=True,
+        help="Expected current work order version.",
+    )
+    p_review.add_argument(
+        "--submission-revision",
+        type=int,
+        required=True,
+        help="Exact submission revision being reviewed.",
+    )
+    p_review.add_argument(
+        "--artifact-sha256",
+        required=True,
+        help="Exact 64-character lowercase hex SHA-256 of the reviewed artifact.",
+    )
+    p_review.add_argument(
+        "--verdict",
+        required=True,
+        help="Review verdict: APPROVE or REQUEST_CHANGES.",
+    )
+    p_review.add_argument(
+        "--notes",
+        default="",
+        help="Optional review notes.",
+    )
+
+    # audit
+    p_audit = subparsers.add_parser(
+        "audit",
+        parents=[api_parent],
+        help="Fetch ordered append-only audit history.",
+    )
+    p_audit.add_argument(
+        "--work-order-id",
+        default=None,
+        help="Optional work order ID (omit for global audit log).",
+    )
+    p_audit.add_argument(
+        "--after-seq",
+        type=int,
+        default=None,
+        help="Return events strictly after this sequence number.",
+    )
+    p_audit.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Maximum audit events to return.",
+    )
+
+    return root
+
+
+def _cmd_seed_test_actors(args: argparse.Namespace) -> int:
+    dsn = _resolve_dsn(args)
+    store = open_store(dsn)
+    try:
+        actors = store.seed_default_test_actors(overwrite=bool(args.overwrite))
+        _emit_stdout_json(
+            {
+                "warning": TEST_ACTORS_WARNING,
+                "backend": store.backend,
+                "actors": actors,
+            }
+        )
+        return 0
+    finally:
+        store.close()
+
+
+def _cmd_serve(args: argparse.Namespace) -> int:
+    if args.port < 0 or args.port > 65535:
+        raise _CLIUsageError("CLI_USAGE_ERROR", "--port must be between 0 and 65535", exit_code=2)
+    dsn = _resolve_dsn(args)
+    store = open_store(dsn)
+    try:
+        seeded_actors: list[dict[str, Any]] = []
+        if args.seed_test_actors:
+            seeded_actors = store.seed_default_test_actors(overwrite=False)
+
+        server = create_server(
+            store,
+            host=args.host,
+            port=args.port,
+            quiet=bool(args.quiet),
+        )
+
+        def _on_ready(srv: Any) -> None:
+            _emit_stdout_json(
+                {
+                    "status": "listening",
+                    "host": srv.bound_host,
+                    "port": srv.bound_port,
+                    "url": srv.base_url,
+                    "backend": store.backend,
+                    "seeded_actors": seeded_actors,
+                },
+                compact=True,
+            )
+
+        serve_until_stopped(server, on_ready=_on_ready, close_store=False)
+        return 0
+    finally:
+        store.close()
+
+
+def _run_command(args: argparse.Namespace) -> int:
+    cmd = args.command
+
+    if cmd == "seed-test-actors":
+        return _cmd_seed_test_actors(args)
+    if cmd == "serve":
+        return _cmd_serve(args)
+
+    client = _resolve_client(args)
+
+    if cmd == "health":
+        _emit_stdout_json(client.health())
+        return 0
+
+    if cmd == "me":
+        _emit_stdout_json(client.me())
+        return 0
+
+    if cmd == "create":
+        payload = (
+            _parse_json_object_arg("--payload", args.payload)
+            if args.payload is not None
+            else None
+        )
+        result = client.create_work_order(
+            title=args.title,
+            description=args.description,
+            payload=payload,
+            idempotency_key=args.idempotency_key,
+        )
+        _emit_stdout_json(result)
+        return 0
+
+    if cmd == "pull":
+        available = _parse_available_arg(args.available)
+        result = client.list_work_orders(
+            status=args.status,
+            available=available,
+            limit=args.limit,
+        )
+        _emit_stdout_json(result)
+        return 0
+
+    if cmd == "get":
+        _emit_stdout_json(client.get_work_order(args.work_order_id))
+        return 0
+
+    if cmd == "claim":
+        result = client.claim_work_order(
+            args.work_order_id,
+            expected_version=args.expected_version,
+            lease_seconds=args.lease_seconds,
+            idempotency_key=args.idempotency_key,
+        )
+        _emit_stdout_json(result)
+        return 0
+
+    if cmd == "submit":
+        test_evidence = _parse_json_object_arg("--test-evidence", args.test_evidence)
+        result = client.submit_work_order(
+            args.work_order_id,
+            expected_version=args.expected_version,
+            fence_token=args.fence_token,
+            artifact_ref=args.artifact_ref,
+            artifact_sha256=args.artifact_sha256,
+            test_evidence=test_evidence,
+            idempotency_key=args.idempotency_key,
+        )
+        _emit_stdout_json(result)
+        return 0
+
+    if cmd == "review":
+        result = client.review_work_order(
+            args.work_order_id,
+            expected_version=args.expected_version,
+            submission_revision=args.submission_revision,
+            artifact_sha256=args.artifact_sha256,
+            verdict=args.verdict,
+            notes=args.notes,
+            idempotency_key=args.idempotency_key,
+        )
+        _emit_stdout_json(result)
+        return 0
+
+    if cmd == "audit":
+        if args.work_order_id is not None:
+            result = client.get_work_order_audit(
+                args.work_order_id,
+                after_seq=args.after_seq,
+                limit=args.limit,
+            )
+        else:
+            result = client.get_audit(
+                after_seq=args.after_seq,
+                limit=args.limit,
+            )
+        _emit_stdout_json(result)
+        return 0
+
+    raise _CLIUsageError("CLI_USAGE_ERROR", f"Unknown command: {cmd!r}", exit_code=2)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    try:
+        args = parser.parse_args(list(argv) if argv is not None else None)
+        return _run_command(args)
+    except _CLIUsageError as exc:
+        _emit_stderr_error(exc.code, exc.message)
+        return exc.exit_code
+    except SwarmariumAPIError as exc:
+        _emit_stderr_error(exc.code, exc.message, status_code=exc.status_code)
+        return 1
+    except SwarmariumError as exc:
+        _emit_stderr_error(exc.code, exc.message, status_code=exc.http_status)
+        return 1
+    except SystemExit as exc:
+        if exc.code is None:
+            return 0
+        if isinstance(exc.code, int):
+            return exc.code
+        return 1
+    except Exception as exc:
+        _emit_stderr_error("CLI_ERROR", str(exc))
+        return 1
