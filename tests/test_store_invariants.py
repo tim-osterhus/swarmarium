@@ -709,9 +709,9 @@ def test_concurrent_claim_contention_and_concurrent_idempotent_create(
 
 
 def test_deterministic_lease_expiry_takeover_and_submit_rejections(
-    backend_dsn: tuple[str, str],
+    sql_backend_dsn: tuple[str, str],
 ) -> None:
-    _backend, dsn = backend_dsn
+    _backend, dsn = sql_backend_dsn
     clock = FakeClock(1_700_000_000_000)
     store = open_store(dsn, clock_fn=clock)
     try:
@@ -996,10 +996,10 @@ def test_review_binding_distinct_reviewer_and_revoked_replay_rejection(
 
 
 def test_audit_cursor_never_skips_pending_cross_order_commit(
-    backend_dsn: tuple[str, str],
+    sql_backend_dsn: tuple[str, str],
 ) -> None:
     """R1 regression: cross-order pending commit cannot let another order commit ahead of cursor."""
-    _backend, dsn = backend_dsn
+    _backend, dsn = sql_backend_dsn
     store_a = open_store(dsn, init_schema=True)
     store_b = open_store(dsn, init_schema=False)
     reader_store = open_store(dsn, init_schema=False)
@@ -1174,10 +1174,10 @@ def test_audit_cursor_never_skips_pending_cross_order_commit(
 
 
 def test_get_work_order_snapshot_coherent_across_concurrent_submit_and_review(
-    backend_dsn: tuple[str, str],
+    sql_backend_dsn: tuple[str, str],
 ) -> None:
     """R2 regression: get_work_order returns a single coherent MVCC snapshot across concurrent writes."""
-    _backend, dsn = backend_dsn
+    _backend, dsn = sql_backend_dsn
     writer_store = open_store(dsn, init_schema=True)
     reader_store = open_store(dsn, init_schema=False)
     release_1 = threading.Event()

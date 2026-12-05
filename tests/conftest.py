@@ -1,9 +1,16 @@
 """Shared pytest fixtures for Swarmarium core v1.0 tests.
 
 Provides:
-- Parametrized `backend_dsn` over ["sqlite", "postgres"] with isolated
-  disposable PostgreSQL schema lifecycle driven by `SWARMARIUM_TEST_PG_DSN`.
-- Deterministic `FakeClock` for server-time lease expiry store tests.
+- Parametrized `backend_dsn` over ["sqlite", "postgres", "spacetimedb"] with:
+  * isolated SQLite files under `tmp_path`,
+  * isolated disposable PostgreSQL schema lifecycle driven by `SWARMARIUM_TEST_PG_DSN`,
+  * isolated live SpacetimeDB v2.17.0 standalone databases with per-run CLI config
+    and ephemeral owner identity strictly outside the repository.
+- Parametrized `sql_backend_dsn` over ["sqlite", "postgres"] for SQL-whitebox
+  tests (`FakeClock`, SQLite/PG internal transaction & `pg_locks` hooks).
+- Dedicated `stdb_instance_factory` for full engine stop/restart, cold backup/restore,
+  and native subscription end-to-end tests.
+- Deterministic `FakeClock` for server-time lease expiry SQL store tests.
 - Portable real-subprocess CLI runner (`run_cli`, `run_cli_json`) and
   `ManagedServer` supporting clean stop/restart on both Windows and Linux.
 """
@@ -29,6 +36,22 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 import pytest
+
+from tests.spacetime_fixture import (
+    STDB_ENABLED_ENV,
+    STDB_TOKEN_ENV,
+    LoopbackPortPool,
+    ManagedSpacetimeServer,
+    SpacetimeBinaries,
+    build_module_bundle,
+    create_default_port_pool,
+    default_module_path,
+    find_prebuilt_module_bundle,
+    new_disposable_db_name,
+    redact_secrets,
+    resolve_runtime_root,
+    resolve_stdb_binaries,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PG_DSN_ENV = "SWARMARIUM_TEST_PG_DSN"
@@ -114,12 +137,9 @@ def _execute_pg_ddl(driver_name: str, driver_mod: Any, dsn: str, sql: str) -> No
         conn.close()
 
 
-@pytest.fixture(params=["sqlite", "postgres"])
-def backend_dsn(
-    request: pytest.FixtureRequest, tmp_path: Path
+def _yield_sqlite_or_pg(
+    backend: str, tmp_path: Path
 ) -> Iterator[tuple[str, str]]:
-    """Yield `(backend_name, dsn)` for SQLite and (when configured) PostgreSQL."""
-    backend = str(request.param)
     if backend == "sqlite":
         db_path = tmp_path / f"swarmarium_{uuid.uuid4().hex[:8]}.db"
         yield "sqlite", str(db_path)
@@ -153,6 +173,216 @@ def backend_dsn(
             base_dsn,
             f'DROP SCHEMA IF EXISTS "{schema}" CASCADE',
         )
+
+
+def _stdb_gateway_available() -> bool:
+    """Check whether `open_store('spacetimedb://...', init_schema=False)` is wired."""
+    try:
+        from swarmarium.store import open_store
+
+        store = open_store("spacetimedb://127.0.0.1:3161/probe-check", init_schema=False)
+        store.close()
+        return True
+    except Exception:
+        return False
+
+
+class LazySpacetimeSession:
+    """Lazily starts one isolated persisted SpacetimeDB standalone server per pytest session."""
+
+    def __init__(self, port_pool: LoopbackPortPool) -> None:
+        self._port_pool = port_pool
+        self._lock = threading.Lock()
+        self.binaries: SpacetimeBinaries | None = None
+        self.runtime_root: Path | None = None
+        self.server: ManagedSpacetimeServer | None = None
+        self.module_dir: Path = default_module_path()
+        self.prebuilt_bundle: Path | None = None
+        self._skip_reason: str | None = None
+
+    def ensure_ready(self) -> tuple[ManagedSpacetimeServer, Path | None]:
+        with self._lock:
+            if self._skip_reason is not None:
+                pytest.skip(self._skip_reason)
+            if self.server is not None:
+                return self.server, self.prebuilt_bundle
+
+            enabled = os.environ.get(STDB_ENABLED_ENV, "1").strip().lower()
+            if enabled in ("0", "false", "no", "off"):
+                self._skip_reason = f"{STDB_ENABLED_ENV}={enabled!r}; SpacetimeDB tests skipped."
+                pytest.skip(self._skip_reason)
+
+            bins = resolve_stdb_binaries()
+            if bins is None:
+                self._skip_reason = (
+                    "Pinned SpacetimeDB v2.17.0 binaries not found; set SWARMARIUM_STDB_BIN_DIR "
+                    "to run live SpacetimeDB tests."
+                )
+                pytest.skip(self._skip_reason)
+
+            if not (self.module_dir / "package.json").is_file():
+                self._skip_reason = (
+                    f"SpacetimeDB module not yet present at {self.module_dir}; skipping live STDB tests."
+                )
+                pytest.skip(self._skip_reason)
+
+            if not _stdb_gateway_available():
+                self._skip_reason = (
+                    "SpacetimeStore gateway forwarding (`spacetimedb://`) not yet wired in swarmarium.store."
+                )
+                pytest.skip(self._skip_reason)
+
+            self.binaries = bins
+            self.runtime_root = resolve_runtime_root()
+            session_dir = self.runtime_root / f"session-{uuid.uuid4().hex[:8]}"
+            session_dir.mkdir(parents=True, exist_ok=True)
+
+            bundle = find_prebuilt_module_bundle(self.module_dir)
+            if bundle is None:
+                bundle = build_module_bundle(bins, self.module_dir, work_dir=session_dir)
+            self.prebuilt_bundle = bundle
+
+            port = self._port_pool.acquire()
+            srv = ManagedSpacetimeServer(
+                binaries=bins,
+                run_dir=session_dir / "standalone",
+                port=port,
+                port_pool=self._port_pool,
+            )
+            srv.start()
+            srv.ensure_owner_identity()
+            self.server = srv
+            return srv, self.prebuilt_bundle
+
+    def publish_fresh_db(self, prefix: str = "sw-it") -> tuple[ManagedSpacetimeServer, str, str, str]:
+        srv, bundle = self.ensure_ready()
+        db_name = new_disposable_db_name(prefix)
+        if bundle is not None and bundle.is_file():
+            srv.publish_module(db_name, js_path=bundle)
+        else:
+            srv.publish_module(db_name, module_path=self.module_dir)
+        assert srv.owner_token is not None
+        return srv, db_name, srv.dsn_for(db_name), srv.owner_token
+
+    def close(self) -> None:
+        with self._lock:
+            if self.server is not None:
+                parent_dir = self.server.run_dir.parent
+                self.server.cleanup(remove_files=True)
+                self.server = None
+                try:
+                    import shutil
+
+                    if parent_dir.exists() and parent_dir.name.startswith("session-"):
+                        shutil.rmtree(parent_dir, ignore_errors=True)
+                except Exception:
+                    pass
+
+
+@pytest.fixture(scope="session")
+def stdb_port_pool() -> LoopbackPortPool:
+    return create_default_port_pool()
+
+
+@pytest.fixture(scope="session")
+def stdb_session(stdb_port_pool: LoopbackPortPool) -> Iterator[LazySpacetimeSession]:
+    session = LazySpacetimeSession(stdb_port_pool)
+    try:
+        yield session
+    finally:
+        session.close()
+
+
+@pytest.fixture
+def stdb_fresh_db(
+    stdb_session: LazySpacetimeSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[ManagedSpacetimeServer, str, str, str]:
+    """Publish a fresh isolated SpacetimeDB database on the session server."""
+    srv, db_name, dsn, owner_token = stdb_session.publish_fresh_db()
+    monkeypatch.setenv(STDB_TOKEN_ENV, owner_token)
+    return srv, db_name, dsn, owner_token
+
+
+@pytest.fixture
+def stdb_instance_factory(
+    stdb_port_pool: LoopbackPortPool,
+    stdb_session: LazySpacetimeSession,
+) -> Iterator[Callable[..., ManagedSpacetimeServer]]:
+    """Create dedicated persisted ManagedSpacetimeServer instances with auto-cleanup."""
+    created: list[ManagedSpacetimeServer] = []
+    extra_dirs: list[Path] = []
+
+    def _make(
+        *,
+        name: str = "inst",
+        start: bool = True,
+        port: int | None = None,
+    ) -> ManagedSpacetimeServer:
+        # Ensure binaries/module/gateway availability and build once if needed.
+        stdb_session.ensure_ready()
+        assert stdb_session.binaries is not None
+        assert stdb_session.runtime_root is not None
+        acquired_port = stdb_port_pool.acquire(preferred=port)
+        run_dir = stdb_session.runtime_root / f"{name}-{uuid.uuid4().hex[:8]}"
+        srv = ManagedSpacetimeServer(
+            binaries=stdb_session.binaries,
+            run_dir=run_dir,
+            port=acquired_port,
+            port_pool=stdb_port_pool,
+        )
+        created.append(srv)
+        if start:
+            srv.start()
+            srv.ensure_owner_identity()
+        return srv
+
+    def _register(srv: ManagedSpacetimeServer, *cleanup_dirs: Path) -> ManagedSpacetimeServer:
+        created.append(srv)
+        extra_dirs.extend(cleanup_dirs)
+        return srv
+
+    _make.register = _register  # type: ignore[attr-defined]
+    _make.prebuilt_bundle = lambda: stdb_session.prebuilt_bundle  # type: ignore[attr-defined]
+    _make.module_dir = stdb_session.module_dir  # type: ignore[attr-defined]
+    _make.port_pool = stdb_port_pool  # type: ignore[attr-defined]
+
+    try:
+        yield _make
+    finally:
+        import shutil
+
+        for srv in reversed(created):
+            srv.cleanup(remove_files=True)
+        for d in reversed(extra_dirs):
+            if d.exists():
+                shutil.rmtree(d, ignore_errors=True)
+
+
+@pytest.fixture(params=["sqlite", "postgres"])
+def sql_backend_dsn(
+    request: pytest.FixtureRequest, tmp_path: Path
+) -> Iterator[tuple[str, str]]:
+    """Yield `(backend_name, dsn)` for SQLite and PostgreSQL only (SQL-whitebox tests)."""
+    yield from _yield_sqlite_or_pg(str(request.param), tmp_path)
+
+
+@pytest.fixture(params=["sqlite", "postgres", "spacetimedb"])
+def backend_dsn(
+    request: pytest.FixtureRequest,
+    tmp_path: Path,
+    stdb_session: LazySpacetimeSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[tuple[str, str]]:
+    """Yield `(backend_name, dsn)` for SQLite, PostgreSQL, and live SpacetimeDB."""
+    backend = str(request.param)
+    if backend in ("sqlite", "postgres"):
+        yield from _yield_sqlite_or_pg(backend, tmp_path)
+        return
+
+    _srv, _db_name, dsn, owner_token = stdb_session.publish_fresh_db()
+    monkeypatch.setenv(STDB_TOKEN_ENV, owner_token)
+    yield "spacetimedb", dsn
 
 
 def _subprocess_env(extra: dict[str, str] | None = None) -> dict[str, str]:
@@ -230,6 +460,7 @@ class ManagedServer:
     seed_test_actors: bool = False
     quiet: bool = True
     startup_timeout: float = 15.0
+    env: dict[str, str] | None = None
 
     proc: subprocess.Popen[str] | None = None
     readiness: dict[str, Any] | None = None
@@ -259,7 +490,7 @@ class ManagedServer:
 
         popen_kwargs: dict[str, Any] = {
             "cwd": str(REPO_ROOT),
-            "env": _subprocess_env(),
+            "env": _subprocess_env(self.env),
             "stdout": subprocess.PIPE,
             "stderr": subprocess.PIPE,
             "text": True,
@@ -294,7 +525,7 @@ class ManagedServer:
             first_line = line_queue.get(timeout=self.startup_timeout)
         except queue.Empty as exc:
             self.stop()
-            stderr_text = "".join(self._stderr_lines or [])
+            stderr_text = redact_secrets("".join(self._stderr_lines or []))
             raise RuntimeError(
                 f"Server did not emit readiness line within {self.startup_timeout}s.\n"
                 f"stderr={stderr_text!r}"
@@ -304,7 +535,7 @@ class ManagedServer:
             rc = self.proc.wait(timeout=5.0)
             if self._stderr_thread is not None:
                 self._stderr_thread.join(timeout=2.0)
-            stderr_text = "".join(self._stderr_lines or [])
+            stderr_text = redact_secrets("".join(self._stderr_lines or []))
             raise RuntimeError(
                 f"Server exited early (rc={rc}) before readiness.\nstderr={stderr_text!r}"
             )
@@ -391,6 +622,7 @@ def server_factory() -> Iterator[Callable[..., ManagedServer]]:
         port: int = 0,
         seed_test_actors: bool = False,
         quiet: bool = True,
+        env: dict[str, str] | None = None,
     ) -> ManagedServer:
         srv = ManagedServer(
             dsn=dsn,
@@ -398,6 +630,7 @@ def server_factory() -> Iterator[Callable[..., ManagedServer]]:
             port=port,
             seed_test_actors=seed_test_actors,
             quiet=quiet,
+            env=env,
         )
         created.append(srv)
         return srv

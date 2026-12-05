@@ -1,0 +1,179 @@
+import { schema, table, t, type InferSchema } from 'spacetimedb/server';
+
+// ALL tables are private by default (no `public: true` on any state/actor/audit/receipt table).
+// External clients can subscribe ONLY to the identity-scoped `my_events` view.
+
+export const ownerMeta = table(
+  { name: 'owner_meta' },
+  {
+    singleton: t.u8().primaryKey(),
+    ownerIdentity: t.identity(),
+    initializedAtMs: t.i64(),
+  }
+);
+
+export const seqCounter = table(
+  { name: 'seq_counter' },
+  {
+    singleton: t.u8().primaryKey(),
+    nextSeq: t.u64(),
+  }
+);
+
+export const actor = table(
+  { name: 'actors' },
+  {
+    actorId: t.string().primaryKey(),
+    displayName: t.string(),
+    tokenHash: t.string().unique(),
+    permissionsJson: t.string(),
+    active: t.bool(),
+    createdAtMs: t.i64(),
+    updatedAtMs: t.i64(),
+  }
+);
+
+export const identityBinding = table(
+  { name: 'identity_bindings' },
+  {
+    identity: t.identity().primaryKey(),
+    actorId: t.string().index('btree'),
+    createdAtMs: t.i64(),
+    updatedAtMs: t.i64(),
+  }
+);
+
+export const readerGrant = table(
+  { name: 'reader_grants' },
+  {
+    identity: t.identity().primaryKey(),
+    actorId: t.string().index('btree'),
+    streamKey: t.u8().index('btree'),
+  }
+);
+
+export const workOrder = table(
+  { name: 'work_orders' },
+  {
+    workOrderId: t.string().primaryKey(),
+    title: t.string(),
+    description: t.string(),
+    payloadJson: t.string(),
+    status: t.string().index('btree'),
+    version: t.u32(),
+    fenceToken: t.u32(),
+    createdBy: t.string(),
+    activeHolderId: t.option(t.string()),
+    claimedAtMs: t.option(t.i64()),
+    leaseExpiresAtMs: t.option(t.i64()),
+    latestSubmissionRev: t.u32(),
+    createdAtMs: t.i64(),
+    updatedAtMs: t.i64(),
+  }
+);
+
+export const submission = table(
+  {
+    name: 'submissions',
+    indexes: [
+      {
+        accessor: 'byWorkOrderRev',
+        algorithm: 'btree',
+        columns: ['workOrderId', 'revision'],
+      },
+    ],
+  },
+  {
+    submissionId: t.string().primaryKey(),
+    workOrderId: t.string(),
+    revision: t.u32(),
+    submitterActorId: t.string(),
+    fenceToken: t.u32(),
+    artifactRef: t.string(),
+    artifactSha256: t.string(),
+    testEvidenceJson: t.string(),
+    createdAtMs: t.i64(),
+  }
+);
+
+export const review = table(
+  {
+    name: 'reviews',
+    indexes: [
+      {
+        accessor: 'byWorkOrderSubRev',
+        algorithm: 'btree',
+        columns: ['workOrderId', 'submissionRevision'],
+      },
+    ],
+  },
+  {
+    reviewId: t.string().primaryKey(),
+    workOrderId: t.string(),
+    submissionRevision: t.u32(),
+    artifactSha256: t.string(),
+    reviewerActorId: t.string(),
+    verdict: t.string(),
+    notes: t.string(),
+    createdAtMs: t.i64(),
+  }
+);
+
+export const auditEvent = table(
+  {
+    name: 'audit_events',
+    indexes: [
+      {
+        accessor: 'byStreamSeq',
+        algorithm: 'btree',
+        columns: ['streamKey', 'seq'],
+      },
+      {
+        accessor: 'byWorkOrderSeq',
+        algorithm: 'btree',
+        columns: ['workOrderId', 'seq'],
+      },
+    ],
+  },
+  {
+    seq: t.u64().primaryKey(),
+    streamKey: t.u8().index('btree'),
+    eventType: t.string(),
+    workOrderId: t.string(),
+    actorId: t.string(),
+    version: t.u32(),
+    fenceToken: t.u32(),
+    payloadJson: t.string(),
+    createdAtMs: t.i64(),
+  }
+);
+
+export const idempotencyRecord = table(
+  { name: 'idempotency_records' },
+  {
+    compositeKey: t.string().primaryKey(),
+    actorId: t.string().index('btree'),
+    action: t.string(),
+    idempotencyKey: t.string(),
+    requestHash: t.string(),
+    responseStatus: t.u16(),
+    responseBodyJson: t.string(),
+    createdAtMs: t.i64(),
+  }
+);
+
+const spacetimedb = schema({
+  ownerMeta,
+  seqCounter,
+  actor,
+  identityBinding,
+  readerGrant,
+  workOrder,
+  submission,
+  review,
+  auditEvent,
+  idempotencyRecord,
+});
+
+export type AppSchema = InferSchema<typeof spacetimedb>;
+export default spacetimedb;

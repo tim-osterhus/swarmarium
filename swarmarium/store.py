@@ -1946,7 +1946,7 @@ def open_store(
     clock_fn: ClockFn | None = None,
     init_schema: bool = True,
 ) -> AuthorityStore:
-    """Open a SqliteStore or PostgresStore based on DSN scheme."""
+    """Open a SqliteStore, PostgresStore, or SpacetimeStore based on DSN scheme."""
     raw = os.fspath(dsn)
     if not isinstance(raw, str):
         raise ValueError("Store DSN must be a string or path")
@@ -1956,8 +1956,12 @@ def open_store(
             return PostgresStore(raw, clock_fn=clock_fn, init_schema=init_schema)
         if scheme == "sqlite":
             return SqliteStore(raw, clock_fn=clock_fn, init_schema=init_schema)
+        if scheme == "spacetimedb":
+            from .spacetime_store import SpacetimeStore
+
+            return SpacetimeStore(raw, clock_fn=clock_fn, init_schema=init_schema)
         raise ValueError(
             f"Unsupported DSN URI scheme '{scheme}'; "
-            "expected 'sqlite://', 'postgres://', 'postgresql://', or a local SQLite path"
+            "expected 'sqlite://', 'postgres://', 'postgresql://', 'spacetimedb://', or a local SQLite path"
         )
     return SqliteStore(raw, clock_fn=clock_fn, init_schema=init_schema)

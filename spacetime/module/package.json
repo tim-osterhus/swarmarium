@@ -1,0 +1,16 @@
+{
+  "name": "swarmarium-spacetime-module",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Swarmarium authoritative work-order control plane module for SpacetimeDB 2.17.0",
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "spacetimedb": "2.17.0"
+  },
+  "devDependencies": {
+    "typescript": "5.6.2"
+  }
+}

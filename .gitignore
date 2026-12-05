@@ -38,3 +38,18 @@ env/
 Thumbs.db
 .vscode/
 .idea/
+
+# Node / TypeScript & SpacetimeDB build/runtime artifacts
+# Note: package-lock.json and shipped generated bindings
+# (spacetime/client/src/module_bindings/) are intentionally NOT ignored.
+node_modules/
+spacetime/module/dist/
+spacetime/client/dist/
+*.tsbuildinfo
+*.wasm
+*.log
+*.pem
+*.key
+cli.toml
+.spacetime/
+spacetime-runtime/
