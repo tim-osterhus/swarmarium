@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 import os
+from pathlib import Path
 import sys
 from typing import Any, NoReturn, Sequence
 
@@ -23,6 +24,7 @@ from swarmarium.models import (
     parse_strict_json_object,
 )
 from swarmarium.store import open_store
+from swarmarium.workspace import build_manifest, restore_manifest
 
 DEFAULT_DSN = "swarmarium.db"
 DEFAULT_URL = "http://127.0.0.1:8000"
@@ -294,6 +296,30 @@ def build_parser() -> _JsonArgumentParser:
         help="Optional JSON object payload.",
     )
 
+    checkpoint = subparsers.add_parser(
+        "checkpoint", parents=[api_parent], help="Retain a verified, explicitly selected workspace snapshot."
+    )
+    checkpoint.add_argument("work_order_id")
+    checkpoint.add_argument("--expected-version", type=int, required=True)
+    checkpoint.add_argument("--fence-token", type=int, required=True)
+    checkpoint.add_argument("--idempotency-key", required=True)
+    checkpoint.add_argument("--root", type=Path, required=True)
+    checkpoint.add_argument("--entrypoint", required=True, help="Relative project map, included automatically.")
+    checkpoint.add_argument("--file", action="append", default=[], help="Additional relative path, repeatable.")
+    checkpoint.add_argument("--progress-file", type=Path, required=True, help="UTF-8 progress JSON.")
+    checkpoint.add_argument("--successor-actor-id")
+    checkpoint.add_argument("--reviewer-actor-id")
+
+    for operation, help_text in (
+        ("recover", "Inspect a verified checkpoint without claiming the order."),
+        ("resume", "Check the current lease and resume from the latest applicable checkpoint."),
+    ):
+        read = subparsers.add_parser(operation, parents=[api_parent], help=help_text)
+        read.add_argument("work_order_id")
+        read.add_argument("--output", type=Path, help="Restore selected bytes in a new directory.")
+        if operation == "recover":
+            read.add_argument("--version", type=int, help="Exact checkpoint version. Defaults to latest.")
+
     # pull
     p_pull = subparsers.add_parser(
         "pull",
@@ -306,7 +332,7 @@ def build_parser() -> _JsonArgumentParser:
         nargs="?",
         const="true",
         default=None,
-        help="Filter by claimability ('true' or 'false'; bare --available means true).",
+        help="Filter by lease availability (bare --available means true). Check assignment and checkpoint access separately.",
     )
     p_pull.add_argument("--limit", type=int, default=None, help="Maximum rows to return.")
 
@@ -551,6 +577,30 @@ def _run_command(args: argparse.Namespace) -> int:
 
     if cmd == "me":
         _emit_stdout_json(client.me())
+        return 0
+
+    if cmd == "checkpoint":
+        progress = _parse_json_object_arg("--progress-file", args.progress_file.read_text(encoding="utf-8-sig"))
+        manifest = build_manifest(args.root, args.entrypoint, args.file, progress)
+        result = client.publish_checkpoint(
+            args.work_order_id, expected_version=args.expected_version, fence_token=args.fence_token,
+            manifest=manifest, successor_actor_id=args.successor_actor_id, reviewer_actor_id=args.reviewer_actor_id,
+            idempotency_key=args.idempotency_key,
+        )
+        _emit_stdout_json(result)
+        return 0
+
+    if cmd in ("recover", "resume"):
+        if cmd == "resume":
+            result = client.resume_checkpoint(args.work_order_id)
+        else:
+            result = client.get_checkpoint(args.work_order_id, version=args.version)
+        manifest = result.pop("manifest")
+        if args.output is not None:
+            restore_manifest(manifest, args.output)
+        result.update(entrypoint=manifest["entrypoint"], progress=manifest["progress"],
+                      files=[{"path": f["path"], "sha256": f["sha256"]} for f in manifest["files"]])
+        _emit_stdout_json(result)
         return 0
 
     if cmd == "inbox":

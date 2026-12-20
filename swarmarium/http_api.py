@@ -624,6 +624,31 @@ class SwarmariumRequestHandler(BaseHTTPRequestHandler):
             work_order_id = segments[2]
             action = segments[3]
 
+            if action == "checkpoints":
+                self._require_method(method, ("GET", "POST"))
+                token = self._extract_bearer_token()
+                if method == "GET":
+                    params = _parse_query_params(query, frozenset({"version"}))
+                    version = None
+                    if "version" in params:
+                        version = _parse_non_neg_int_param(
+                            "version", params["version"], min_value=1, max_value=_MAX_INBOX_SEQUENCE
+                        )
+                    return 200, store.get_checkpoint(token, work_order_id, version=version)
+                _parse_query_params(query, frozenset())
+                key = self._extract_idempotency_key()
+                body = self._read_json_object_body()
+                _validate_allowed_body_fields(body, frozenset({
+                    "expected_version", "fence_token", "manifest", "successor_actor_id", "reviewer_actor_id"
+                }))
+                result = store.publish_checkpoint(
+                    token, work_order_id, expected_version=body.get("expected_version"),
+                    fence_token=body.get("fence_token"), manifest=body.get("manifest"),
+                    successor_actor_id=body.get("successor_actor_id"),
+                    reviewer_actor_id=body.get("reviewer_actor_id"), idempotency_key=key,
+                )
+                return result.status_code, result.body
+
             if action == "claim":
                 self._require_method(method, ("POST",))
                 token = self._extract_bearer_token()

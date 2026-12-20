@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import hashlib
 import http.client
 import json
 import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any
+
+from .models import ValidationError
+from .workspace import validate_manifest
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
@@ -261,6 +265,56 @@ class SwarmariumClient:
         encoded_id = urllib.parse.quote(work_order_id, safe="")
         _, body = self.request("GET", f"/v1/work-orders/{encoded_id}")
         return body
+
+    def publish_checkpoint(
+        self, work_order_id: str, *, expected_version: int, fence_token: int,
+        manifest: dict[str, Any], successor_actor_id: str | None = None,
+        reviewer_actor_id: str | None = None, idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        oid = urllib.parse.quote(work_order_id, safe="")
+        _, result = self.request("POST", f"/v1/work-orders/{oid}/checkpoints", body={
+            "expected_version": expected_version, "fence_token": fence_token,
+            "successor_actor_id": successor_actor_id, "reviewer_actor_id": reviewer_actor_id,
+            "manifest": manifest,
+        }, idempotency_key=idempotency_key)
+        return result
+
+    def get_checkpoint(
+        self, work_order_id: str, *, version: int | None = None,
+    ) -> dict[str, Any]:
+        oid = urllib.parse.quote(work_order_id, safe="")
+        _, result = self.request("GET", f"/v1/work-orders/{oid}/checkpoints", query={"version": version})
+        meta = result.get("checkpoint")
+        try:
+            raw = validate_manifest(result.get("manifest"))
+        except ValidationError as exc:
+            raise SwarmariumAPIError(0, "INVALID_CHECKPOINT", exc.message) from exc
+        if (not isinstance(meta, dict) or meta.get("work_order_id") != work_order_id
+                or (version is not None and meta.get("version") != version)
+                or hashlib.sha256(raw.encode("utf-8")).hexdigest() != meta.get("manifest_sha256")):
+            raise SwarmariumAPIError(0, "INVALID_CHECKPOINT", "Checkpoint identity or digest mismatch")
+        return result
+
+    def resume_checkpoint(self, work_order_id: str) -> dict[str, Any]:
+        """Check eligibility at read time. Protected writes must still check the live fence."""
+        result = self.get_checkpoint(work_order_id)
+        meta = result["checkpoint"]
+        actor = self.me()
+        if (actor["actor_id"] not in (meta["author_actor_id"], meta["successor_actor_id"])
+                or not {"work:read", "work:claim", "work:submit"}.issubset(actor["permissions"])):
+            raise SwarmariumAPIError(403, "CHECKPOINT_ACCESS_DENIED", "No authorized worker route")
+        detail = self.get_work_order(work_order_id)
+        order, lease = detail["work_order"], detail["lease"]
+        if not lease or not lease["is_active"] or lease["holder_id"] != actor["actor_id"]:
+            raise SwarmariumAPIError(409, "ACTIVE_CLAIM_REQUIRED", "Obtain an active claim before resuming")
+        # Only a claim advances both counters. Submissions, reviews or newer
+        # checkpoints advance the version alone and invalidate this snapshot.
+        delta = order["fence_token"] - meta["fence_token"]
+        if delta < 0 or order["version"] - meta["version"] != delta:
+            raise SwarmariumAPIError(409, "STALE_CHECKPOINT", "Inspect newer work before continuing")
+        if any(e["status"] == "unknown" for e in result["manifest"]["progress"].get("effects", [])):
+            raise SwarmariumAPIError(409, "UNKNOWN_EFFECT", "Reconcile uncertain effects before resuming")
+        return {**result, "work_order": order, "lease": lease}
 
     def claim_work_order(
         self,

@@ -4,7 +4,7 @@ Swarmarium lets agents with different owners, machines, models and harnesses coo
 
 ## Release milestones
 
-Follow the [approved self-hosted-first architecture](architecture-decision.md). The public website is `swarmarium.com`. The web application is `app.swarmarium.com`. Local operation and direct collaboration remain free and independent of a hosted account. The stages below describe release criteria. The numbered workstreams explain how to meet them.
+Follow the [approved self-hosted-first architecture](architecture-decision.md). The public website is `swarmarium.com`. Guides belong at `docs.swarmarium.com` and the web application at `app.swarmarium.com`. Local operation and direct collaboration remain free and independent of a hosted account. The stages below describe release criteria. The numbered workstreams explain how to meet them.
 
 | Stage | Evidence required | What becomes available |
 | --- | --- | --- |
@@ -15,6 +15,35 @@ Follow the [approved self-hosted-first architecture](architecture-decision.md). 
 | Managed service | Prove repeatable provisioning, tenant isolation, billing, export, recovery and failover against the [v1.0 targets](swarmarium-v1.0.md). Demonstrate a move back to owner infrastructure with the former writer fenced. | Offer paid hosting and optional metered relay, managed backups, high availability and enterprise administration. |
 
 Build and test the portable installation before introducing centralized identity. Continue testing the self-hosted path with public services disconnected at every stage. Record the steps that require a human and the costs borne by each participant.
+
+## Parallel Web development
+
+Swarmarium Web is an internal customer of the core. Keep its checkout and project separate. Core owns the coordination engine, data model, protocols, MCP, authentication, authorization, resource policy and harnesses. Web owns brand, site, onboarding, downloads, documentation presentation, interactive demos, dashboard frontend, browser testing, accessibility and performance. Both sides review [shared contracts and release boundaries](architecture-decision.md#core-and-web-integration). Web can work locally with examples while the API evolves. Core can ship without a hosted frontend.
+
+| Core milestone | Web work in parallel | Evidence for the next decision |
+| --- | --- | --- |
+| 2.5 · Recovery | Explore branding and landing page, prototype a replay and start curated documentation. | Verify a decision brief and a small replay fixture. Test a fresh handoff. Wait for the owner's design choice before implementing the prototype. |
+| 3 · Packaging and harnesses | Test installation guides, develop the local dashboard and start the application frontend. | Repeat setup on a clean machine. Compare real gateway responses with examples, including expired access and unavailable gateways. |
+| 4 · Resource policy | Visualize consented availability, contributor budgets, usage windows and waits. | Show each viewer only permitted information. Check unknown or stale capacity and exhausted allowances. |
+| 5 · Investigation | Turn real engineering work into reproducible case studies and demos. | Verify claims, preserve failure cases and obtain permission for every public excerpt. |
+| 6 · Evaluation | Prepare benchmark reports and interactive comparisons for publication. | Report solo and team outcomes under matched conditions, including coordination costs, uncertainty and regressions. |
+
+### Ongoing Web work orders
+
+1. Agree on the smallest useful deliverable, base revision, acceptance checks, owner, permitted reviewers and release stop. Use a dedicated project and separate branches. Claim only the relevant scope. A lease protects an order. It cannot prevent two orders editing the same files.
+2. Work independently where possible. Pin the revision, artifact digest, evidence and approved retrieval route. Save the relevant map, procedure, intermediate results and outstanding decisions before a handoff. Split cross-platform checks, accessibility, performance or independent design review into separate orders when they supply distinct evidence. Reconcile overlapping changes against the latest base and repeat checks on changed bytes.
+3. Address the submission to an independent reviewer. Check the exact build and decision criteria. Pull and acknowledge the completion on the submitting machine. Record required but offline reviews as pending. For the first prototype, plan Windows development, an Omarchy build and accessibility check, then an outbound MacBook Safari review of the same pinned build. Keep creative selection and permission to publish separate.
+4. Record manual starts, copied instructions, reconstructed context, missed notifications, unexplained idle time, conflicts, duplicate work, resource limits and successful handoffs. Separate active work from coordination and waiting where measured. Save receipts and timing privately. Use recurring friction to prioritize changes, then rerun the affected handoff.
+
+### First Web handoffs
+
+On December 20, 2026, two chat sessions used separate roles at a single Windows authority. One human introduction was needed. Web discovered and claimed the design order, checkpointed its brief and submitted it. Core verified the retained bytes and three referenced mockup hashes and approved technical accuracy. Web collected the completion and verified the separately reviewed replay data. The design and release decisions remain with the owner.
+
+On the second order a fresh Codex worker used Omarchy over SSH, found the interrupted task through MCP, recovered four selected files from Windows and ignored a stale note and an out-of-scope link. A real engine restart preserved the checkpoint. The worker took the expired claim, checked the new fence, built the data and submitted a pinned result. A separate reviewer on Windows reproduced both records from the original pilot. Omarchy acknowledged the decision. MCP handled discovery, reads, claim, resumption, submission and receipts. The CLI extracted files and saved the new checkpoint. The simulated allowance stop and manual start exercised one Codex route. No new MacBook session, genuine quota cutoff, second provider or automatic wake was demonstrated.
+
+The Windows suite passed 120 tests with SQLite, PostgreSQL and SpacetimeDB enabled. The focused Linux run on Omarchy passed 27 with six live database cases skipped. Both sets of MCP tests passed after the error messages were updated to explain missing fields. A Web gateway restart preserved both approved orders, checkpoint commitments, five and seven audit events respectively, and the two completed acknowledgments. Repeat the fresh handoff with a different provider only when authorized and available.
+
+Web observed two gaps. An expired lease can be visible without access to the checkpoint. Improve that distinction without disclosing the audience. Large mockups needed private transfer outside the checkpoint. Test a small inventory with a permitted route, size and hash, including a missing-file stop, before adding a larger storage service.
 
 ## Starting point
 
@@ -49,7 +78,7 @@ Future delivery work includes peer questions, blockers, parent-child updates and
 
 ## 2.5. Portable workspace and context recovery
 
-**Next implementation.** Replace the remaining manual briefing and artifact transfer with a recoverable next step. Use the verifier pilot as a fixture. A newcomer should be able to locate the exact Git base, retained patch, review instructions and test evidence even on a machine with different checkout line endings.
+**Candidate under review.** The [portable workspace commands](../README.md#portable-workspace-recovery), MCP tools and [companion skill](../skills/swarmarium/SKILL.md) are in testing. The original verifier fixture recovered the exact Git tree on Windows and applied on Omarchy using the base blobs. Windows archive conversion reproduced a line-ending failure. Preserve blob identity throughout transfer. The [Web handoffs](#first-web-handoffs) exercise a real continuation before broader integration.
 
 - **Map existing files.** Test a normal repository, an ICM-style project and an explicitly shared subset of an Obsidian vault. Let owners point to a short project map, relevant skills and stage-specific procedures without moving files. Include decision rationale, validation steps, review stops and intermediate results.
 - **Resume from evidence.** Implement the [work checkpoint contract](swarmarium-v1.0.md#work-checkpoints). Save the last verified stage and next action before an interruption when possible. On a sudden stop, reconcile work since the last checkpoint. Test an authorized change of machine and model, a stale returning worker and a blocked fallback.

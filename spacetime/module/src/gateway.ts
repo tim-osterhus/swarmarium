@@ -1,6 +1,6 @@
 import { Range, type Infer, type TransactionCtx } from 'spacetimedb/server';
 import { Identity } from 'spacetimedb';
-import type { AppSchema, reviewMessage } from './schema';
+import type { AppSchema, reviewMessage, WorkCheckpointRow } from './schema';
 import { sha256Hex } from './crypto';
 import {
   AUDIT_EVENT_TYPE,
@@ -109,6 +109,7 @@ type IdentityBindingRow = {
 
 const SHA256_LOWER_RE = /^[0-9a-f]{64}$/;
 const U64_MAX = (1n << 64n) - 1n;
+const MAX_CHECKPOINT_MANIFEST_BYTES = 768 * 1024;
 
 function okJson(status: number, body: unknown, replayed = false): GatewayRawResponse {
   return { status, bodyJson: JSON.stringify(body), replayed };
@@ -150,6 +151,19 @@ function serializeWorkOrder(row: WorkOrderRow): Record<string, unknown> {
     latest_submission_rev: row.latestSubmissionRev,
     created_at_ms: Number(row.createdAtMs),
     updated_at_ms: Number(row.updatedAtMs),
+  };
+}
+
+function serializeCheckpoint(row: WorkCheckpointRow): Record<string, unknown> {
+  return {
+    work_order_id: row.workOrderId,
+    version: row.version,
+    fence_token: row.fenceToken,
+    author_actor_id: row.authorActorId,
+    successor_actor_id: row.successorActorId ?? null,
+    reviewer_actor_id: row.reviewerActorId ?? null,
+    manifest_sha256: row.manifestSha256,
+    created_at_ms: Number(row.createdAtMs),
   };
 }
 
@@ -426,6 +440,55 @@ function loadWorkOrderOr404(tx: TxCtx, workOrderId: string): WorkOrderRow {
   return row;
 }
 
+function requireClaimedLease(
+  tx: TxCtx,
+  woId: string,
+  expVer: bigint,
+  fence: bigint,
+  actorId: string,
+  operation: 'submitted' | 'checkpointed'
+): { wo: WorkOrderRow; nowMsBig: bigint } {
+  const wo = loadWorkOrderOr404(tx, woId);
+  if (wo.status !== 'CLAIMED') {
+    throw new GatewayRejection(
+      409,
+      'INVALID_STATE',
+      `Work order '${woId}' cannot be ${operation} in status '${wo.status}'`
+    );
+  }
+  if (BigInt(wo.version) !== expVer) {
+    throw new GatewayRejection(
+      409,
+      'VERSION_CONFLICT',
+      `Expected version ${expVer.toString()}, but current version is ${wo.version}`
+    );
+  }
+  if (BigInt(wo.fenceToken) !== fence) {
+    throw new GatewayRejection(
+      409,
+      'FENCE_TOKEN_MISMATCH',
+      `Expected fence_token ${wo.fenceToken}, got ${fence.toString()}`
+    );
+  }
+  if (wo.activeHolderId !== actorId) {
+    throw new GatewayRejection(
+      403,
+      'NOT_LEASE_HOLDER',
+      `Actor '${actorId}' is not the active lease holder for work order '${woId}'`
+    );
+  }
+
+  const nowMsBig = tx.timestamp.toMillis();
+  if (wo.leaseExpiresAtMs === undefined || nowMsBig >= wo.leaseExpiresAtMs) {
+    throw new GatewayRejection(409, 'LEASE_EXPIRED', `Lease on work order '${woId}' has expired`);
+  }
+  return { wo, nowMsBig };
+}
+
+function checkpointKey(workOrderId: string, version: number): string {
+  return JSON.stringify([workOrderId, version]);
+}
+
 function asciiCompare(a: string, b: string): number {
   if (a < b) return -1;
   if (a > b) return 1;
@@ -537,6 +600,47 @@ function handleGetWorkOrder(
     submissions: submissions.map(serializeSubmission),
     reviews: reviews.map(serializeReview),
     server_time_ms: Number(nowMsBig),
+  });
+}
+
+function handleGetCheckpoint(
+  tx: TxCtx,
+  tokenHash: string,
+  args: Record<string, unknown>
+): GatewayRawResponse {
+  const { row: actor, permissions } = authenticateActor(tx, tokenHash);
+  requirePermission(actor, permissions, 'work:read');
+  const workOrderId = validateNonEmptyStr(args.work_order_id, 'work_order_id', 128);
+
+  let checkpoint: WorkCheckpointRow | null = null;
+  if (args.version == null) {
+    for (const row of tx.db.workCheckpoint.workOrderId.filter(workOrderId)) {
+      if (checkpoint === null || row.version > checkpoint.version) {
+        checkpoint = row;
+      }
+    }
+  } else {
+    const version = validateStrictInt(args.version, 'version', {
+      minValue: 1,
+      status: 400,
+      code: 'INVALID_QUERY_PARAM',
+    });
+    checkpoint = tx.db.workCheckpoint.compositeKey.find(checkpointKey(workOrderId, version));
+  }
+  if (checkpoint === null) {
+    throw new GatewayRejection(404, 'CHECKPOINT_NOT_FOUND', 'Work checkpoint was not found');
+  }
+
+  const isAuthor = actor.actorId === checkpoint.authorActorId && permissions.includes('work:submit');
+  const isSuccessor = actor.actorId === checkpoint.successorActorId &&
+    permissions.includes('work:claim') && permissions.includes('work:submit');
+  const isReviewer = actor.actorId === checkpoint.reviewerActorId && permissions.includes('work:review');
+  if (!(isAuthor || isSuccessor || isReviewer)) {
+    throw new GatewayRejection(403, 'CHECKPOINT_ACCESS_DENIED', 'Actor cannot access this work checkpoint');
+  }
+  return okJson(200, {
+    checkpoint: serializeCheckpoint(checkpoint),
+    manifest_json: checkpoint.manifestJson,
   });
 }
 
@@ -923,6 +1027,105 @@ function handleClaimWorkOrder(
   return { status: 200, bodyJson, replayed: false };
 }
 
+function requireCheckpointRecipient(
+  tx: TxCtx,
+  actorId: string,
+  recipientId: string | undefined,
+  permissions: string[]
+): void {
+  if (recipientId === undefined) return;
+  const recipient = tx.db.actor.actorId.find(recipientId);
+  const granted = recipient?.active ? parseActorPermissions(recipient.permissionsJson) : [];
+  if (actorId === recipientId || !permissions.every((permission) => granted.includes(permission))) {
+    throw new GatewayRejection(403, 'INVALID_RECIPIENT', 'Checkpoint recipient lacks the required active grant');
+  }
+}
+
+function handlePublishCheckpoint(
+  tx: TxCtx,
+  tokenHash: string,
+  args: Record<string, unknown>
+): GatewayRawResponse {
+  const action = 'publish_checkpoint';
+  const { row: actor, permissions } = authenticateActor(tx, tokenHash);
+  requirePermission(actor, permissions, 'work:submit');
+  requirePermission(actor, permissions, 'work:read');
+
+  const idemKey = validateIdempotencyKey(args.idempotency_key);
+  if (idemKey === null) {
+    throw new GatewayRejection(400, 'IDEMPOTENCY_KEY_REQUIRED', 'Idempotency-Key is required');
+  }
+  const woId = validateNonEmptyStr(args.work_order_id, 'work_order_id', 128);
+  const expVer = validateControlBigInt(args.expected_version, 'expected_version', { minValue: 1n });
+  const fence = validateControlBigInt(args.fence_token, 'fence_token', { minValue: 1n });
+
+  // The authority adapter validates and canonicalizes the manifest before calling the owner gateway.
+  // Keep that JSON opaque so the digest and returned bytes match the adapter's input.
+  const manifestArg = args.manifest_json;
+  if (typeof manifestArg === 'string' && (manifestArg.length > MAX_CHECKPOINT_MANIFEST_BYTES ||
+    new TextEncoder().encode(manifestArg).byteLength > MAX_CHECKPOINT_MANIFEST_BYTES)) {
+    throw new GatewayRejection(422, 'VALIDATION_ERROR', 'Checkpoint manifest exceeds 768 KiB');
+  }
+  const manifestJson = validateOpaqueJsonObjectStr(manifestArg, 'manifest', {
+    allowNull: false,
+    allowEmpty: false,
+  });
+  const successor = args.successor_actor_id == null ? undefined :
+    validateActorId(args.successor_actor_id, 'successor_actor_id', 403, 'INVALID_RECIPIENT');
+  const reviewer = args.reviewer_actor_id == null ? undefined :
+    validateActorId(args.reviewer_actor_id, 'reviewer_actor_id', 403, 'INVALID_RECIPIENT');
+  const manifestSha256 = sha256Hex(manifestJson);
+  const requestHash = sha256Hex(JSON.stringify([
+    action, woId, expVer.toString(), fence.toString(), manifestSha256, successor, reviewer,
+  ]));
+  const cached = lookupIdempotency(tx, actor.actorId, action, idemKey, requestHash);
+  if (cached !== null) return cached;
+
+  if (successor !== undefined && successor === reviewer) {
+    throw new GatewayRejection(403, 'INVALID_RECIPIENT', 'Checkpoint successor and reviewer must be distinct');
+  }
+  requireCheckpointRecipient(tx, actor.actorId, successor, ['work:read', 'work:claim', 'work:submit']);
+  requireCheckpointRecipient(tx, actor.actorId, reviewer, ['work:read', 'work:review']);
+
+  const { wo, nowMsBig } = requireClaimedLease(tx, woId, expVer, fence, actor.actorId, 'checkpointed');
+  const version = wo.version + 1;
+  const checkpoint = tx.db.workCheckpoint.insert({
+    compositeKey: checkpointKey(woId, version),
+    workOrderId: woId,
+    version,
+    fenceToken: wo.fenceToken,
+    authorActorId: actor.actorId,
+    successorActorId: successor,
+    reviewerActorId: reviewer,
+    manifestSha256,
+    manifestJson,
+    createdAtMs: nowMsBig,
+  });
+  tx.db.workOrder.workOrderId.update({ ...wo, version, updatedAtMs: nowMsBig });
+  insertAuditEvent(tx, {
+    seq: allocateNextSeq(tx),
+    eventType: 'WORK_CHECKPOINT_PUBLISHED',
+    workOrderId: woId,
+    actorId: actor.actorId,
+    version,
+    fenceToken: wo.fenceToken,
+    payload: { manifest_sha256: manifestSha256 },
+    createdAtMs: nowMsBig,
+  });
+
+  const response = okJson(201, { checkpoint: serializeCheckpoint(checkpoint) });
+  insertIdempotency(tx, {
+    actorId: actor.actorId,
+    action,
+    idempotencyKey: idemKey,
+    requestHash,
+    responseStatus: response.status,
+    responseBodyJson: response.bodyJson,
+    createdAtMs: nowMsBig,
+  });
+  return response;
+}
+
 function handleSubmitWorkOrder(
   tx: TxCtx,
   tokenHash: string,
@@ -994,40 +1197,7 @@ function handleSubmitWorkOrder(
     }
   }
 
-  const wo = loadWorkOrderOr404(tx, woId);
-  if (wo.status !== 'CLAIMED') {
-    throw new GatewayRejection(
-      409,
-      'INVALID_STATE',
-      `Work order '${woId}' cannot be submitted in status '${wo.status}'`
-    );
-  }
-  if (BigInt(wo.version) !== expVer) {
-    throw new GatewayRejection(
-      409,
-      'VERSION_CONFLICT',
-      `Expected version ${expVer.toString()}, but current version is ${wo.version}`
-    );
-  }
-  if (BigInt(wo.fenceToken) !== fence) {
-    throw new GatewayRejection(
-      409,
-      'FENCE_TOKEN_MISMATCH',
-      `Expected fence_token ${wo.fenceToken}, got ${fence.toString()}`
-    );
-  }
-  if (wo.activeHolderId !== actorRow.actorId) {
-    throw new GatewayRejection(
-      403,
-      'NOT_LEASE_HOLDER',
-      `Actor '${actorRow.actorId}' is not the active lease holder for work order '${woId}'`
-    );
-  }
-
-  const nowMsBig = tx.timestamp.toMillis();
-  if (wo.leaseExpiresAtMs === undefined || nowMsBig >= wo.leaseExpiresAtMs) {
-    throw new GatewayRejection(409, 'LEASE_EXPIRED', `Lease on work order '${woId}' has expired`);
-  }
+  const { wo, nowMsBig } = requireClaimedLease(tx, woId, expVer, fence, actorRow.actorId, 'submitted');
 
   const seq = allocateNextSeq(tx);
   const submissionId = nextUniqueEntityId(tx, 'sub', seq);
@@ -1575,6 +1745,8 @@ export function dispatchGatewayInTx(
       return handleListWorkOrders(tx, tokenHash, args);
     case 'get_work_order':
       return handleGetWorkOrder(tx, tokenHash, args);
+    case 'get_checkpoint':
+      return handleGetCheckpoint(tx, tokenHash, args);
     case 'list_audit_events':
       return handleListAuditEvents(tx, tokenHash, args);
     case 'list_inbox':
@@ -1585,6 +1757,8 @@ export function dispatchGatewayInTx(
       return handleCreateWorkOrder(tx, tokenHash, args);
     case 'claim_work_order':
       return handleClaimWorkOrder(tx, tokenHash, args);
+    case 'publish_checkpoint':
+      return handlePublishCheckpoint(tx, tokenHash, args);
     case 'submit_work_order':
       return handleSubmitWorkOrder(tx, tokenHash, args);
     case 'submit_for_review':

@@ -11,6 +11,7 @@ requires-python = ">=3.11"
 dependencies = []
 
 [project.optional-dependencies]
+mcp = ["mcp>=1.30,<2"]
 postgres = [
     "psycopg[binary]>=3.1",
 ]

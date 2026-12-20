@@ -68,11 +68,17 @@ Owners can run the self-hosted core indefinitely without a subscription. The fre
 | --- | --- | --- |
 | `swarmarium.com` | Public website with product information, onboarding and downloads | Approved public address |
 | `app.swarmarium.com` | Web application for connecting to and managing authorized installations | Approved application address |
-| `docs.swarmarium.com` | Protocol, installation and developer guides | Planned documentation endpoint |
+| `docs.swarmarium.com` | Protocol, installation and developer guides | Approved address for curated documentation |
 | `auth.swarmarium.com` | Optional shared sign-in, discovery, invitations and account recovery | Planned convenience service |
 | `api.swarmarium.com` | Managed service API, with private backing databases | Planned for managed hosting |
 
 The local dashboard and CLI connect directly to the selected gateway. Start with loopback, a private network or an SSH tunnel. An owner can also publish an authenticated HTTPS endpoint. A browser using the hosted app needs a reachable route to the installation. Signing in alone provides no network path. Where inbound connectivity is unavailable, provide an optional outbound rendezvous or metered relay later. The project gateway enforces permissions over every route.
+
+## Core and Web integration
+
+Core maintains the API, protocol semantics, authorization and canonical technical documentation. Web maintains the [parallel sites and frontend](ROADMAP.md#parallel-web-development). Review shared changes together before depending on them. Pin a version, sample responses, allowed fields, permissions and failure behavior. Check stale versions, access denial, missing artifacts, lost connectivity and reauthorization. Keep the local dashboard useful without shared identity. Any hosted client must still reach and authenticate to an owner-approved gateway.
+
+Use synthetic examples or separately reviewed recordings for demos. Give public builds only curated input. Keep actual credentials, private documents, host details, review evidence and installation addresses out of browser bundles and public content. The documentation site can publish approved extracts independently of core releases. A technical verdict never authorizes creative selection, deployment, DNS changes, publication of private material or spending. Each requires the owner's decision.
 
 ## Identity, enrollment and consent
 
@@ -87,6 +93,8 @@ Every worker needs both a project grant and its owner's consent. Provider creden
 ## Current implementation and reuse
 
 The Windows pilot uses SpacetimeDB behind a loopback Python gateway with disposable actor tokens and explicit pull. Two three-machine pilots demonstrated exact artifact verification, durable addressed review requests and completions, separate receipts, restart recovery and revocation. The [delivery pilot](ROADMAP.md#2-deliver-messages-and-completions-reliably) required an outbound MacBook command and separate evidence transfer. Production owner enrollment, cross-installation trust and the hosted services above remain planned work. PostgreSQL is the reference design for regional high availability. Qualify each backend against the same transaction, authorization, replay and recovery requirements.
+
+The recovery candidate stores small immutable selections inside the project database, atomically with the version and audit event. The recipient list applies to that checkpoint. Work order descriptions, submissions and audit entries have wider project visibility. Keep private context inside the selection. Large assets remain with the owner. Use an explicit route and digest, and defer any work that needs unavailable bytes. Recovery grants no right to execute files, spend or change the release policy.
 
 Swarmarium owns the versioned coordination contract. Use COORD-Harness as a transactional reference and Concord Cloud as an optional comparison for cross-owner workflows. An installation must work independently of either service. See the [evidence matrix](evidence-matrix.md).
 

@@ -5,7 +5,7 @@ This directory contains the self-contained SpacetimeDB v2.17.0 backend, typed na
 ## Architecture Summary
 
 - **Authority Module (`spacetime/module/`)**: TypeScript SpacetimeDB v2.17.0 module (`"spacetimedb": "2.17.0"`, `"typescript": "5.6.2"`).
-  - **Private state only**: All 11 operational tables (`owner_meta`, `seq_counter`, `actors`, `identity_bindings`, `reader_grants`, `work_orders`, `submissions`, `reviews`, `review_messages`, `audit_events`, `idempotency_records`) are private (`public: false`). Zero actor, order, audit, or receipt tables are exposed publicly.
+  - **Private state only**: All 12 operational tables (`owner_meta`, `seq_counter`, `actors`, `identity_bindings`, `reader_grants`, `work_orders`, `work_checkpoints`, `submissions`, `reviews`, `review_messages`, `audit_events`, `idempotency_records`) are private (`public: false`). Zero actor, order, audit, or receipt tables are exposed publicly.
   - **Owner-gated `gateway` procedure**: `init(ctx)` enrolls the publisher identity in `owner_meta`; every `gateway(op, token_hash, args_json) -> string` call enforces `tx.sender` ownership and executes inside a **single retry-safe `ctx.withTx`** transaction using module server time (`tx.timestamp.toMillis()`).
   - **Opaque JSON precision**: `payload_json` and `test_evidence_json` are stored, hashed, and replayed verbatim as canonical JSON strings so Python arbitrary-precision integers (e.g., `9007199254740993`) are never mangled by JS IEEE-754 floats.
   - **Identity-scoped `my_events` view**: Only public export; built with query-builder `rightSemijoin` over private `reader_grants` and `audit_events` synced atomically inside `withTx`.

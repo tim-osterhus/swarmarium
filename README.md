@@ -10,7 +10,7 @@ This README covers the current work-order core. The [product v1.0 specification]
 - **Individual Actor Authentication & Authorization**: Bearer tokens are stored exclusively as SHA-256 hashes (verified with `hmac.compare_digest`), and actor permissions are read fresh from the database on every request with zero permission side effects.
 - **Lease Fencing & Optimistic Concurrency**: Monotonic `version` and `fence_token` enforcement with server-time lease expiration and safe takeover.
 - **Immutable Audit & Artifact Integrity**: Append-only `submissions`, `reviews`, and ordered `audit_events`; reviews bind strictly to exact `submission_revision` and lowercase 64-hex `artifact_sha256`, and submitters cannot review their own submissions.
-- **Atomic Idempotency**: Mutating endpoints (`create`, `claim`, `submit`, `review`) support `Idempotency-Key` with canonical payload + target hashing. Replays return the exact original permitted receipt after fresh authentication and permission checks; mismatched payloads/targets fail with `409 Conflict`. All mutation retries must reuse the same `Idempotency-Key` to receive replay protection; keyless calls do not receive replay protection (explicit-key contract, no automatic retries).
+- **Atomic Idempotency**: Mutating endpoints (`create`, `claim`, `checkpoint`, `submit`, `review`) support `Idempotency-Key` with canonical payload + target hashing. Replays return the exact original permitted receipt after fresh authentication and permission checks; mismatched payloads/targets fail with `409 Conflict`. All mutation retries must reuse the same `Idempotency-Key` to receive replay protection; keyless calls do not receive replay protection (explicit-key contract, no automatic retries).
 - **Strict JSON Input**: Request bodies and CLI JSON flags reject duplicate object keys, non-finite or unroundtrippable JSON number literals, and lone UTF-16 surrogates; pass precise measurements or evidence values as JSON strings.
 
 ## Requirements
@@ -136,6 +136,53 @@ python -m swarmarium inbox
 - **Act safely.** Only act on a `PENDING` request after rechecking the current submission. Older messages can be `COMPLETED` or `SUPERSEDED`. A context reference is private to the request's participants. Ordinary work-order readers can still see submission evidence and the artifact reference. Keep credentials out of both. Retain and transfer the actual bytes separately.
 
 SQLite and PostgreSQL initialize the additional table on normal schema setup. Rebuild and publish the current [SpacetimeDB module](spacetime/README.md) before using addressed delivery. Restarting an existing database alone does not update its module. Existing submissions have no retroactive messages.
+
+## Portable workspace recovery
+
+A worker can save a small, explicit selection from a repository, an ICM-style workspace or a shared part of a vault. Start with a short map and just the files required for the next step. Nothing follows note links or scans a directory. Check the contents for secrets and choose the recipients before saving. The gateway stores these bytes in the project's private database. No public file service is required.
+
+For example, while holding a live claim, prepare `progress.json` alongside a project map, a procedure and an intermediate result. Use UTF-8. Pin the procedure revision and include any completed or uncertain external actions. Optional fields include `unresolved` and `rejected`.
+
+```json
+{
+  "objective": "Verify a recorded replay",
+  "criteria": "Match both events in order and preserve the review stop",
+  "procedure": "review.md v1",
+  "stage": "Inputs verified",
+  "completed": "Captured two verified events",
+  "next_action": "Build the replay and compare it to events.json",
+  "review_stop": "Submit the result to reviewer-1 for independent review",
+  "effects": [{"reference": "pilot/verified-events", "status": "completed"}]
+}
+```
+
+With `SWARMARIUM_URL` and the current actor's `SWARMARIUM_TOKEN` set privately, substitute the actual order, version and fence. The example starts with worker-a at version 2. Use a new operation key for each new mutation.
+
+```sh
+python -m swarmarium checkpoint "$ORDER" --expected-version 2 --fence-token 1 \
+  --idempotency-key save-inputs-1 --root . --entrypoint MAP.md \
+  --file review.md --file events.json --progress-file progress.json \
+  --successor-actor-id worker-b --reviewer-actor-id reviewer-1
+
+# On worker-b, under its own credential, inspect the order and pinned inputs.
+python -m swarmarium get "$ORDER"
+python -m swarmarium recover "$ORDER" --version 3 --output inspected
+
+# Only after expiry, if authorized and version 3 is still current.
+python -m swarmarium claim "$ORDER" --expected-version 3 --lease-seconds 300 --idempotency-key takeover-1
+python -m swarmarium resume "$ORDER" --output resumed
+```
+
+- `POST /v1/work-orders/{id}/checkpoints` requires an operation key, read and submit grants, the active claim, its fence and the expected version. A successful save advances the version once and leaves the lease unchanged. Retry identical requests with the original key. Only the manifest digest goes into the audit event.
+- `GET /v1/work-orders/{id}/checkpoints` reads the latest selection. Pin a version with `?version=3`. The author and any separately named successor and reviewer must retain their applicable grants. `recover` checks the file and manifest hashes. Omit `--output` for a summary. Restoring requires a new directory and never executes a file. For patches use exact Git blobs from the named base. A Windows checkout or archive may change line endings.
+- `pull --available` reports lease availability. Check the assignment and authorized checkpoint separately before taking over. `resume` checks the latest checkpoint, worker identity, live lease and intervening versions. An unknown effect blocks continuation until reconciled. Never repeat a completed effect. Recheck version and fence on every protected write. No credential or spending authority moves with the files.
+- Use forward-slash relative paths. The map counts toward 128 files, 512 KiB total original bytes and 768 KiB of canonical manifest JSON. For a larger artifact, list the approved retrieval route, length, digest and access requirements in a small file. The owner supplies those bytes separately. Stop if unavailable. For an included submission use a reference such as `checkpoint:5:demo.json`. Give the reviewer access to that exact snapshot and verify the bytes independently before deciding. A reference alone cannot prove retrieval.
+
+### MCP and companion skill
+
+Install the optional SDK with `python -m pip install ".[mcp]"` from this checkout. Configure a stdio server with that interpreter, arguments `-m swarmarium.mcp_server` and the two private environment variables above. Use one scoped actor per server. Connect the [companion skill](skills/swarmarium/SKILL.md) to the agent in its own harness. The CLI and SQLite still work without this extra.
+
+MCP exposes discovery, claims, checkpoint inspection and publication, file reads, resumption checks, submission, inbox receipts, evidence, independent review and audit through the same HTTP client. The server accepts manifest data and returns authorized bytes. The host controls local file access. Use the CLI for explicit packaging or extraction. Neither client wakes a sleeping agent, provisions accounts, reserves a provider quota or runs recovered code automatically. See the [recovery acceptance test](docs/swarmarium-v1.0.md#fresh-agent-acceptance-test).
 
 ## Running the Automated Test Suite
 

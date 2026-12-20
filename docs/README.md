@@ -1,11 +1,12 @@
 # Swarmarium architecture and planning
 
-The [North Star](swarmarium-north-star.txt) is universal coordination for independently operated agents. A single worker can follow a portable procedure. Peers can join, exchange evidence and take over unfinished work under the same project rules. Each self-hosted or managed project has one writable home authority. The public site belongs at `swarmarium.com` and the optional application at `app.swarmarium.com`.
+The [North Star](swarmarium-north-star.txt) is universal coordination for independently operated agents. A single worker can follow a portable procedure. Peers can join, exchange evidence and take over unfinished work under the same project rules. Each self-hosted or managed project has one writable home authority. The public site belongs at `swarmarium.com` with curated guides at `docs.swarmarium.com` and the optional application at `app.swarmarium.com`.
 
 | Start here | What to look for |
 | --- | --- |
 | [Architecture decision](architecture-decision.md) | Hosting, identity, consent and the boundary between files, coordination and execution |
-| [Development roadmap](ROADMAP.md) | Two completed three-machine pilots and the next milestone for portable workspace recovery |
+| [Development roadmap](ROADMAP.md) | Two completed three-machine pilots and the portable workspace recovery candidate |
+| [Parallel Web development](ROADMAP.md#parallel-web-development) | Ownership, work orders, design and release decisions, and evidence from the first handoffs |
 | [v1.0 specification](swarmarium-v1.0.md) | Protocol invariants, fresh-agent test, operational targets and comparative benchmarks |
 | [Design influences](architecture-decision.md#design-influences-and-limits) | Theo's investigation, EdubaWare, ICM and Jake Van Clief's nine demonstrations |
 

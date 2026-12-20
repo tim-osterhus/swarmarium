@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import json
 import os
@@ -49,6 +50,7 @@ from .models import (
     validate_strict_int,
     validate_verdict,
 )
+from .workspace import validate_manifest
 
 ClockFn = Callable[[], int]
 ConnectFn = Callable[[str], Any]
@@ -245,6 +247,20 @@ class AuthorityStore:
             """,
             "CREATE INDEX IF NOT EXISTS idx_work_orders_status ON work_orders (status)",
             "CREATE INDEX IF NOT EXISTS idx_work_orders_status_lease ON work_orders (status, lease_expires_at_ms)",
+            """
+            CREATE TABLE IF NOT EXISTS work_checkpoints (
+                work_order_id TEXT NOT NULL REFERENCES work_orders(work_order_id),
+                version INTEGER NOT NULL CHECK (version >= 1),
+                fence_token INTEGER NOT NULL CHECK (fence_token >= 1),
+                author_actor_id TEXT NOT NULL REFERENCES actors(actor_id),
+                successor_actor_id TEXT NULL REFERENCES actors(actor_id),
+                reviewer_actor_id TEXT NULL REFERENCES actors(actor_id),
+                manifest_sha256 TEXT NOT NULL CHECK (LENGTH(manifest_sha256) = 64),
+                manifest_json TEXT NOT NULL,
+                created_at_ms BIGINT NOT NULL,
+                PRIMARY KEY (work_order_id, version)
+            )
+            """,
             """
             CREATE TABLE IF NOT EXISTS submissions (
                 submission_id TEXT PRIMARY KEY,
@@ -479,6 +495,38 @@ class AuthorityStore:
                 "Recipient must be another active actor with work:read and work:review",
             )
 
+    def _require_eligible_checkpoint_recipients(
+        self,
+        conn: Any,
+        author_id: str,
+        successor_id: str | None,
+        reviewer_id: str | None,
+    ) -> None:
+        recipients = (
+            (successor_id, {"work:read", "work:claim", "work:submit"}),
+            (reviewer_id, {"work:read", "work:review"}),
+        )
+        if successor_id is not None and successor_id == reviewer_id:
+            raise AuthorizationError(
+                "INVALID_RECIPIENT", "Successor and reviewer must be different actors"
+            )
+        ph = self._placeholder
+        with _cursor(conn) as cur:
+            for actor_id, required in recipients:
+                if actor_id is None:
+                    continue
+                cur.execute(
+                    f"SELECT permissions_json FROM actors "
+                    f"WHERE actor_id = {ph} AND actor_id <> {ph} AND active = 1",
+                    (actor_id, author_id),
+                )
+                row = cur.fetchone()
+                if row is None or not required.issubset(json.loads(row[0])):
+                    raise AuthorizationError(
+                        "INVALID_RECIPIENT",
+                        "Checkpoint recipients must be other active actors with the required permissions",
+                    )
+
     def _lookup_idempotency(
         self,
         conn: Any,
@@ -596,6 +644,44 @@ class AuthorityStore:
                 f"Work order '{work_order_id}' was not found",
             )
         return self._row_to_work_order(row)
+
+    def _require_active_claim(
+        self,
+        wo: WorkOrder,
+        actor: Actor,
+        expected_version: int,
+        fence_token: int,
+        *,
+        operation: str,
+    ) -> int:
+        wo_id = wo.work_order_id
+        if wo.status != WorkOrderStatus.CLAIMED.value:
+            raise ConflictError(
+                "INVALID_STATE",
+                f"Work order '{wo_id}' cannot be {operation} in status '{wo.status}'",
+            )
+        if wo.version != expected_version:
+            raise ConflictError(
+                "VERSION_CONFLICT",
+                f"Expected version {expected_version}, but current version is {wo.version}",
+            )
+        if wo.fence_token != fence_token:
+            raise ConflictError(
+                "FENCE_TOKEN_MISMATCH",
+                f"Expected fence_token {wo.fence_token}, got {fence_token}",
+            )
+        if wo.active_holder_id != actor.actor_id:
+            raise AuthorizationError(
+                "NOT_LEASE_HOLDER",
+                f"Actor '{actor.actor_id}' is not the active lease holder for work order '{wo_id}'",
+            )
+        now_ms = self._now_ms()
+        if wo.lease_expires_at_ms is None or now_ms >= wo.lease_expires_at_ms:
+            raise ConflictError(
+                "LEASE_EXPIRED",
+                f"Lease on work order '{wo_id}' has expired",
+            )
+        return now_ms
 
     def _recover_idempotent_race(
         self,
@@ -957,6 +1043,55 @@ class AuthorityStore:
             "reviews": [self._row_to_review(r).to_dict() for r in rev_rows],
             "server_time_ms": now_ms,
         }
+
+    def get_checkpoint(
+        self, token: str, work_order_id: str, *, version: int | None = None
+    ) -> dict[str, Any]:
+        ph = self._placeholder
+        with self._transaction(write=False) as conn:
+            actor = self._authenticate_in_txn(conn, token)
+            self._require_permission(actor, "work:read")
+            wo_id = validate_non_empty_str(work_order_id, "work_order_id", max_length=128)
+            if version is None:
+                selector = "ORDER BY version DESC LIMIT 1"
+                params = (wo_id,)
+            else:
+                version = validate_strict_int(
+                    version,
+                    "version",
+                    min_value=1,
+                    max_value=_MAX_SAFE_SEQUENCE,
+                    error_cls=BadRequestError,
+                    error_code="INVALID_QUERY_PARAM",
+                )
+                selector = f"AND version = {ph}"
+                params = (wo_id, version)
+
+            with _cursor(conn) as cur:
+                cur.execute(
+                    f"SELECT work_order_id, version, fence_token, author_actor_id, "
+                    f"successor_actor_id, reviewer_actor_id, manifest_sha256, created_at_ms, "
+                    f"manifest_json FROM work_checkpoints WHERE work_order_id = {ph} {selector}",
+                    params,
+                )
+                checkpoint = _fetchone_dict(cur)
+            if checkpoint is None:
+                raise NotFoundError("CHECKPOINT_NOT_FOUND", "Checkpoint was not found")
+
+            audience = (
+                (checkpoint["author_actor_id"], {"work:submit"}),
+                (checkpoint["successor_actor_id"], {"work:claim", "work:submit"}),
+                (checkpoint["reviewer_actor_id"], {"work:review"}),
+            )
+            if not any(
+                actor.actor_id == actor_id and required.issubset(actor.permissions)
+                for actor_id, required in audience
+            ):
+                raise AuthorizationError(
+                    "CHECKPOINT_ACCESS_DENIED", "Actor cannot access this checkpoint"
+                )
+            manifest = json.loads(checkpoint.pop("manifest_json"))
+            return {"checkpoint": checkpoint, "manifest": manifest}
 
     def list_audit_events(
         self,
@@ -1461,6 +1596,114 @@ class AuthorityStore:
                     return recovered
             raise
 
+    def publish_checkpoint(
+        self,
+        token: str,
+        work_order_id: str,
+        *,
+        expected_version: int,
+        fence_token: int,
+        manifest: dict,
+        successor_actor_id: str | None = None,
+        reviewer_actor_id: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> MutationResult:
+        action = "publish_checkpoint"
+        ph = self._placeholder
+        with self._transaction(write=True) as conn:
+            actor = self._authenticate_in_txn(conn, token)
+            self._require_permission(actor, "work:submit")
+            self._require_permission(actor, "work:read")
+
+            idem_key = validate_idempotency_key(idempotency_key)
+            if idem_key is None:
+                raise BadRequestError(
+                    "IDEMPOTENCY_KEY_REQUIRED", "Checkpoint publication requires an Idempotency-Key"
+                )
+            wo_id = validate_non_empty_str(work_order_id, "work_order_id", max_length=128)
+            exp_ver = validate_strict_int(expected_version, "expected_version", min_value=1)
+            fence = validate_strict_int(fence_token, "fence_token", min_value=1)
+            try:
+                if successor_actor_id is not None:
+                    successor_actor_id = validate_actor_id(successor_actor_id)
+                if reviewer_actor_id is not None:
+                    reviewer_actor_id = validate_actor_id(reviewer_actor_id)
+            except ValidationError as exc:
+                raise AuthorizationError("INVALID_RECIPIENT", exc.message) from exc
+
+            manifest_json = validate_manifest(manifest)
+            manifest_sha256 = hashlib.sha256(manifest_json.encode("utf-8")).hexdigest()
+            req_hash = hash_request(
+                {
+                    "action": action,
+                    "work_order_id": wo_id,
+                    "expected_version": exp_ver,
+                    "fence_token": fence,
+                    "manifest_sha256": manifest_sha256,
+                    "successor_actor_id": successor_actor_id,
+                    "reviewer_actor_id": reviewer_actor_id,
+                }
+            )
+            cached = self._lookup_idempotency(conn, actor.actor_id, action, idem_key, req_hash)
+            if cached is not None:
+                return cached
+
+            self._require_eligible_checkpoint_recipients(
+                conn, actor.actor_id, successor_actor_id, reviewer_actor_id
+            )
+            wo = self._load_work_order(conn, wo_id, for_update=True)
+            now_ms = self._require_active_claim(wo, actor, exp_ver, fence, operation="checkpointed")
+            new_version = wo.version + 1
+            checkpoint = {
+                "work_order_id": wo_id,
+                "version": new_version,
+                "fence_token": fence,
+                "author_actor_id": actor.actor_id,
+                "successor_actor_id": successor_actor_id,
+                "reviewer_actor_id": reviewer_actor_id,
+                "manifest_sha256": manifest_sha256,
+                "created_at_ms": now_ms,
+            }
+            with _cursor(conn) as cur:
+                cur.execute(
+                    f"INSERT INTO work_checkpoints "
+                    f"(work_order_id, version, fence_token, author_actor_id, successor_actor_id, "
+                    f"reviewer_actor_id, manifest_sha256, created_at_ms, manifest_json) "
+                    f"VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph})",
+                    (
+                        wo_id, new_version, fence, actor.actor_id, successor_actor_id,
+                        reviewer_actor_id, manifest_sha256, now_ms, manifest_json,
+                    ),
+                )
+                cur.execute(
+                    f"UPDATE work_orders SET version = {ph}, updated_at_ms = {ph} "
+                    f"WHERE work_order_id = {ph}",
+                    (new_version, now_ms, wo_id),
+                )
+
+            self._insert_audit_event(
+                conn,
+                event_type="WORK_CHECKPOINT_PUBLISHED",
+                work_order_id=wo_id,
+                actor_id=actor.actor_id,
+                version=new_version,
+                fence_token=fence,
+                payload={"manifest_sha256": manifest_sha256},
+                created_at_ms=now_ms,
+            )
+            body = {"checkpoint": checkpoint}
+            self._insert_idempotency(
+                conn,
+                actor_id=actor.actor_id,
+                action=action,
+                idempotency_key=idem_key,
+                request_hash=req_hash,
+                response_status=201,
+                response_body=body,
+                created_at_ms=now_ms,
+            )
+            return MutationResult(status_code=201, body=body, replayed=False)
+
     def submit_work_order(
         self,
         token: str,
@@ -1561,33 +1804,9 @@ class AuthorityStore:
                     if cached is not None:
                         return cached
 
-                if wo.status != WorkOrderStatus.CLAIMED.value:
-                    raise ConflictError(
-                        "INVALID_STATE",
-                        f"Work order '{wo_id}' cannot be submitted in status '{wo.status}'",
-                    )
-                if wo.version != exp_ver:
-                    raise ConflictError(
-                        "VERSION_CONFLICT",
-                        f"Expected version {exp_ver}, but current version is {wo.version}",
-                    )
-                if wo.fence_token != fence:
-                    raise ConflictError(
-                        "FENCE_TOKEN_MISMATCH",
-                        f"Expected fence_token {wo.fence_token}, got {fence}",
-                    )
-                if wo.active_holder_id != actor.actor_id:
-                    raise AuthorizationError(
-                        "NOT_LEASE_HOLDER",
-                        f"Actor '{actor.actor_id}' is not the active lease holder for work order '{wo_id}'",
-                    )
-
-                now_ms = self._now_ms()
-                if wo.lease_expires_at_ms is None or now_ms >= wo.lease_expires_at_ms:
-                    raise ConflictError(
-                        "LEASE_EXPIRED",
-                        f"Lease on work order '{wo_id}' has expired",
-                    )
+                now_ms = self._require_active_claim(
+                    wo, actor, exp_ver, fence, operation="submitted"
+                )
 
                 submission_id = f"sub-{uuid.uuid4().hex}"
                 new_rev = wo.latest_submission_rev + 1

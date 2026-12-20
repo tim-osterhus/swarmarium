@@ -46,6 +46,7 @@ from .models import (
     validate_verdict,
 )
 from .store import AuthorityStore, ClockFn
+from .workspace import validate_manifest
 
 SPACETIME_TOKEN_ENV = "SWARMARIUM_SPACETIME_TOKEN"
 _DEFAULT_TIMEOUT_SECONDS = 30.0
@@ -68,6 +69,7 @@ _READ_ONLY_OPS: frozenset[str] = frozenset(
         "authenticate",
         "list_work_orders",
         "get_work_order",
+        "get_checkpoint",
         "list_audit_events",
         "list_inbox",
         "admin_get_actor",
@@ -907,6 +909,36 @@ class SpacetimeStore(AuthorityStore):
             "server_time_ms": int(body["server_time_ms"]),
         }
 
+    def get_checkpoint(
+        self, token: str, work_order_id: str, *, version: int | None = None
+    ) -> dict[str, Any]:
+        token_hash = _hash_actor_token(token)
+        try:
+            wo_id = _ensure_utf8_str(
+                validate_non_empty_str(work_order_id, "work_order_id", max_length=128),
+                "work_order_id",
+            )
+            if version is not None:
+                version = validate_strict_int(
+                    version,
+                    "version",
+                    min_value=1,
+                    max_value=_MAX_SAFE_INTEGER,
+                    error_cls=BadRequestError,
+                    error_code="INVALID_QUERY_PARAM",
+                )
+        except (BadRequestError, ValidationError):
+            self._verify_auth_before_local_validation_error(token_hash, "work:read")
+            raise
+
+        _, body, _ = self._call_gateway(
+            "get_checkpoint", token_hash, {"work_order_id": wo_id, "version": version}
+        )
+        return {
+            "checkpoint": body["checkpoint"],
+            "manifest": json.loads(body["manifest_json"]),
+        }
+
     def list_audit_events(
         self,
         token: str,
@@ -1105,6 +1137,56 @@ class SpacetimeStore(AuthorityStore):
             },
             replayed=replayed,
         )
+
+    def publish_checkpoint(
+        self,
+        token: str,
+        work_order_id: str,
+        *,
+        expected_version: int,
+        fence_token: int,
+        manifest: dict[str, Any],
+        successor_actor_id: str | None = None,
+        reviewer_actor_id: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> MutationResult:
+        token_hash = _hash_actor_token(token)
+        try:
+            idem_key = validate_idempotency_key(idempotency_key)
+            if idem_key is None:
+                raise BadRequestError("IDEMPOTENCY_KEY_REQUIRED", "Idempotency-Key is required")
+            wo_id = _ensure_utf8_str(
+                validate_non_empty_str(work_order_id, "work_order_id", max_length=128),
+                "work_order_id",
+            )
+            exp_ver = validate_strict_int(expected_version, "expected_version", min_value=1)
+            fence = validate_strict_int(fence_token, "fence_token", min_value=1)
+            manifest_json = validate_manifest(manifest)
+            try:
+                if successor_actor_id is not None:
+                    successor_actor_id = validate_actor_id(successor_actor_id)
+                if reviewer_actor_id is not None:
+                    reviewer_actor_id = validate_actor_id(reviewer_actor_id)
+            except ValidationError as exc:
+                raise AuthorizationError("INVALID_RECIPIENT", exc.message) from exc
+        except (BadRequestError, ValidationError, AuthorizationError):
+            self._verify_auth_before_local_validation_error(token_hash, "work:submit", "work:read")
+            raise
+
+        status, body, replayed = self._call_gateway(
+            "publish_checkpoint",
+            token_hash,
+            {
+                "work_order_id": wo_id,
+                "expected_version": _encode_control_int(exp_ver),
+                "fence_token": _encode_control_int(fence),
+                "manifest_json": manifest_json,
+                "successor_actor_id": successor_actor_id,
+                "reviewer_actor_id": reviewer_actor_id,
+                "idempotency_key": idem_key,
+            },
+        )
+        return MutationResult(status_code=status, body=body, replayed=replayed)
 
     def submit_work_order(
         self,

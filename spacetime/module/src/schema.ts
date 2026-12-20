@@ -1,4 +1,4 @@
-import { schema, table, t, type InferSchema } from 'spacetimedb/server';
+import { schema, table, t, type Infer, type InferSchema } from 'spacetimedb/server';
 
 // ALL tables are private by default (no `public: true` on any state/actor/audit/receipt table).
 // External clients can subscribe ONLY to the identity-scoped `my_events` view.
@@ -71,6 +71,24 @@ export const workOrder = table(
     updatedAtMs: t.i64(),
   }
 );
+
+const workCheckpoint = table(
+  { name: 'work_checkpoints' },
+  {
+    compositeKey: t.string().primaryKey(),
+    workOrderId: t.string().index('btree'),
+    version: t.u32(),
+    fenceToken: t.u32(),
+    authorActorId: t.string(),
+    successorActorId: t.option(t.string()),
+    reviewerActorId: t.option(t.string()),
+    manifestSha256: t.string(),
+    manifestJson: t.string(),
+    createdAtMs: t.i64(),
+  }
+);
+
+export type WorkCheckpointRow = Infer<typeof workCheckpoint.rowType>;
 
 export const submission = table(
   {
@@ -207,6 +225,7 @@ const spacetimedb = schema({
   identityBinding,
   readerGrant,
   workOrder,
+  workCheckpoint,
   submission,
   review,
   reviewMessage,

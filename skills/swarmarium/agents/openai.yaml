@@ -1,0 +1,4 @@
+interface:
+  display_name: "Swarmarium"
+  short_description: "Resume, submit and review Swarmarium work orders"
+  default_prompt: "Use $swarmarium to inspect my authorized project, recover pending work and report the next safe action."
