@@ -5,6 +5,9 @@ from __future__ import annotations
 import hashlib
 import http.client
 import json
+import os
+from pathlib import Path
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -14,6 +17,29 @@ from .models import ValidationError
 from .workspace import validate_manifest
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def token_from_env() -> str | None:
+    """Load only the worker credential. A paired device key stays with its owner."""
+    token = os.environ.get("SWARMARIUM_TOKEN")
+    filename = os.environ.get("SWARMARIUM_TOKEN_FILE")
+    if filename is None:
+        return token
+    if token:
+        raise ValueError("Configure only one of SWARMARIUM_TOKEN and SWARMARIUM_TOKEN_FILE")
+    try:
+        token = Path(filename).read_text(encoding="ascii").strip()
+    except (OSError, UnicodeError):
+        raise ValueError("Could not read SWARMARIUM_TOKEN_FILE") from None
+    if not token or not token.isprintable() or any(c.isspace() for c in token):
+        raise ValueError("Invalid worker credential file")
+    return token
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        # A redirect must never forward project or device credentials.
+        return None
 
 
 class SwarmariumAPIError(Exception):
@@ -55,17 +81,17 @@ class SwarmariumClient:
             raise ValueError("base_url must be a non-empty string")
         self.base_url = base_url.strip().rstrip("/")
         parsed = urllib.parse.urlsplit(self.base_url)
-        if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        if (parsed.scheme.lower() not in ("http", "https") or not parsed.hostname
+                or parsed.username is not None or parsed.query or parsed.fragment):
             raise ValueError(
                 "base_url must use http:// or https:// with a valid host"
             )
         self.token = token
         self.timeout = timeout
         host = (parsed.hostname or "").lower()
-        if host in _LOOPBACK_HOSTS:
-            self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        else:
-            self._opener = urllib.request.build_opener()
+        self._private_transport = parsed.scheme == "https" or host in _LOOPBACK_HOSTS
+        handlers = [urllib.request.ProxyHandler({})] if host in _LOOPBACK_HOSTS else []
+        self._opener = urllib.request.build_opener(_NoRedirect(), *handlers)
 
     def request(
         self,
@@ -119,6 +145,9 @@ class SwarmariumClient:
 
         if extra_headers:
             headers.update(extra_headers)
+
+        if not self._private_transport and any(h.lower() == "authorization" for h in headers):
+            raise SwarmariumAPIError(0, "INSECURE_TRANSPORT", "Use loopback or HTTPS for credentials")
 
         req = urllib.request.Request(
             url,
@@ -190,6 +219,22 @@ class SwarmariumClient:
             )
         return status_code, parsed
 
+    def pair_device(
+        self, invitation: str, *, installation_id: str, device_key: str, agent_token: str,
+    ) -> dict[str, Any]:
+        _, result = self.request("POST", "/v1/devices/pair", token=invitation, body={
+            "installation_id": installation_id, "device_key": device_key, "agent_token": agent_token,
+        })
+        return result
+
+    def renew_agent(
+        self, device_key: str, *, installation_id: str, agent_token: str,
+    ) -> dict[str, Any]:
+        _, result = self.request("POST", "/v1/devices/renew", token=device_key, body={
+            "installation_id": installation_id, "agent_token": agent_token,
+        })
+        return result
+
     def health(self) -> dict[str, Any]:
         _, body = self.request("GET", "/v1/health", include_auth=False)
         return body
@@ -220,6 +265,31 @@ class SwarmariumClient:
             body={"stage": stage},
         )
         return body
+
+    def pickup(self, wait_seconds: int = 0) -> dict[str, Any]:
+        """Return the first batch still needing acknowledgment. Never mark delivery on read."""
+        if type(wait_seconds) is not int or not 0 <= wait_seconds <= 300:
+            raise SwarmariumAPIError(400, "INVALID_WAIT", "wait_seconds must be between 0 and 300")
+        deadline = time.monotonic() + wait_seconds
+        cursor = 0
+        while True:
+            try:
+                page = self.list_inbox(after_seq=cursor, limit=100)
+            except SwarmariumAPIError as exc:
+                if exc.code != "CONNECTION_ERROR" or time.monotonic() >= deadline:
+                    raise
+            else:
+                messages = page["messages"]
+                pending = [m for m in messages if m["acknowledged_at_ms"] is None]
+                if pending:
+                    return {"messages": pending}
+                if messages:
+                    cursor = page["next_after_seq"]
+                    if len(messages) == 100:
+                        continue
+                if time.monotonic() >= deadline:
+                    return {"messages": []}
+            time.sleep(min(2.0, max(0.0, deadline - time.monotonic())))
 
     def create_work_order(
         self,

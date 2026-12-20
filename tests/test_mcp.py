@@ -46,12 +46,15 @@ def _env(client):
 
 
 @asynccontextmanager
-async def _session(client):
+async def _session(client, *, token_file=None):
+    env = _env(client)
+    if token_file is not None:
+        env = {"SWARMARIUM_URL": client.base_url, "SWARMARIUM_TOKEN_FILE": str(token_file)}
     params = StdioServerParameters(
         command=sys.executable,
         args=["-m", "swarmarium.mcp_server"],
         cwd=REPO_ROOT,
-        env=_env(client),
+        env=env,
     )
     async with stdio_client(params) as (receive, send):
         async with ClientSession(receive, send, read_timeout_seconds=timedelta(seconds=15)) as session:
@@ -87,7 +90,7 @@ def test_mcp_stdio_work_review_and_cli_parity(project, tmp_path):
         async with _session(worker) as session:
             tools = {tool.name: tool for tool in (await session.list_tools()).tools}
             assert tools.keys() == {
-                "me", "list_work_orders", "get_work_order", "claim_work_order", "list_inbox",
+                "me", "list_work_orders", "get_work_order", "claim_work_order", "list_inbox", "pickup",
                 "record_receipt", "get_submission_evidence", "submit_work_order", "review_work_order",
                 "get_work_order_audit", "get_audit", "publish_checkpoint", "get_checkpoint",
                 "read_checkpoint_file", "resume_checkpoint",
@@ -127,13 +130,26 @@ def test_mcp_stdio_work_review_and_cli_parity(project, tmp_path):
 
         async with _session(reviewer) as session:
             _, inbox, _ = run_cli_json(["inbox"], env=_env(reviewer))
+            assert (await _call(session, "pickup"))["messages"] == inbox["messages"]
             assert await _call(session, "list_inbox") == inbox
             message, = inbox["messages"]
             mid = message["message_id"]
             observed = await _call(session, "record_receipt", message_id=mid, stage="OBSERVED")
             assert observed == reviewer.record_receipt(mid, "OBSERVED")
+
+        # The first process stopped after observation. Reconnect without its cursor.
+        token_file = tmp_path / "worker.token"
+        token_file.write_text(reviewer.token + "\n", encoding="ascii")
+        async with _session(reviewer, token_file=token_file) as session:
+            _, pending, _ = run_cli_json(["pickup"], env=_env(reviewer))
+            assert await _call(session, "pickup") == pending
+            recovered, = pending["messages"]
+            assert recovered["message_id"] == mid
+            assert recovered["observed_at_ms"] is not None
+            assert recovered["acknowledged_at_ms"] is None
             _, ack, _ = run_cli_json(["receipt", str(mid), "--stage", "ACKNOWLEDGED"], env=_env(reviewer))
             assert await _call(session, "record_receipt", message_id=mid, stage="ACKNOWLEDGED") == ack
+            assert await _call(session, "pickup") == {"messages": []}
             pin = {
                 "work_order_id": oid, "submission_revision": message["submission_revision"],
                 "artifact_sha256": sha,

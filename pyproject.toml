@@ -26,6 +26,10 @@ swarmarium = "swarmarium.cli:main"
 where = ["."]
 include = ["swarmarium*"]
 
+[tool.setuptools.data-files]
+"share/swarmarium/skills/swarmarium" = ["skills/swarmarium/SKILL.md"]
+"share/swarmarium/skills/swarmarium/agents" = ["skills/swarmarium/agents/openai.yaml"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 python_files = ["test_*.py"]

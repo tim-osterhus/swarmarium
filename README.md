@@ -20,6 +20,10 @@ This README covers the current work-order core. The [product v1.0 specification]
 - `pytest>=8.0` for running the test suite
 - Optional for PostgreSQL: `psycopg[binary]>=3.1` (or `psycopg2-binary`)
 
+## Private owner setup
+
+For a new project, follow the [owner installation and device pairing guide](docs/owner-setup.md). The Step 3 candidate creates one SQLite project per private directory. It supports single-use invitations, worker expiry, rotation, device revocation and inbox pickup after reconnect. The CLI and MCP accept a worker credential file. Keep owner files and device keys outside the worker's environment.
+
 ## Local SQLite Quickstart & CLI Walkthrough
 
 Run directly from the repository root with `python -m swarmarium` (no global install required):
@@ -238,9 +242,9 @@ Each PostgreSQL test creates an isolated disposable schema (`swarmarium_test_<uu
 ## Current core scope and known gaps
 
 - **Localhost HTTP Transport**: The built-in server speaks plain HTTP (`ThreadingHTTPServer`) intended for localhost dogfooding or placement behind a TLS-terminating reverse proxy. TLS, rate limiting, and multi-tenant network isolation are outside the current local server.
-- **Out-of-Band Actor Provisioning**: There is intentionally no HTTP endpoint to create, modify, or revoke actors/permissions; actor lifecycle management is store-level / CLI-seeded only.
+- **Owner administration.** Only the local installation owner can authorize new pairings and revoke grants. The managed SQLite gateway accepts invitation redemption and device renewal. Existing unmanaged SQLite, PostgreSQL and SpacetimeDB installations retain their original actor provisioning.
 - **SQLite vs. PostgreSQL Concurrency & Snapshots**:
   - SQLite runs in `WAL` mode with `BEGIN IMMEDIATE` write serialization and `BEGIN` snapshot reads suitable for single-host dogfooding.
   - PostgreSQL write transactions run under `SET TRANSACTION ISOLATION LEVEL READ COMMITTED READ WRITE` and acquire a schema-scoped transaction advisory lock (`SELECT pg_advisory_xact_lock(<namespace>, hashtext(COALESCE(current_schema(), '')))`) before reading actors/idempotency/orders or allocating `BIGSERIAL` audit sequences (with `SELECT ... FOR UPDATE` defense-in-depth), guaranteeing commit-ordered audit cursors across work orders without leaking session lock state on pooled connections.
   - PostgreSQL read transactions (`get_work_order`, `list_work_orders`, `list_audit_events`, `authenticate`, `health_check`) run under `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY` for consistent MVCC snapshots across multi-query reads without acquiring or blocking on the write advisory lock.
-- **Test coverage.** The review inbox passed 87 tests on Windows with SQLite, PostgreSQL and SpacetimeDB enabled. See the [delivery pilot](docs/ROADMAP.md#2-deliver-messages-and-completions-reliably) for the separate Linux and MacBook checks.
+- **Test coverage.** The Step 2.5 recovery candidate passed 120 tests on Windows with SQLite, PostgreSQL and SpacetimeDB enabled. See the [delivery pilot](docs/ROADMAP.md#2-deliver-messages-and-completions-reliably) for the separate Linux and MacBook checks.

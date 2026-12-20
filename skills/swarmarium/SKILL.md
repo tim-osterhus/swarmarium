@@ -28,6 +28,8 @@ Availability only describes the lease. Check your assignment first. Another work
 
 ## Deliver and review
 
+On startup or reconnect, use `pickup` to find unacknowledged messages. It can wait briefly for the gateway. Reading does not create a receipt. Check the pinned evidence before acting, and never infer a verdict from acknowledgment. An expired or revoked worker must stop and refer renewal to its device owner. Keep device credentials out of the agent environment.
+
 For pinned evidence, use the exact names and JSON types in the MCP schema. For example, use `read_checkpoint_file(work_order_id, version, path)` and `get_submission_evidence(work_order_id, submission_revision, artifact_sha256)`. Versions and revisions are integers.
 
 Use `list_inbox` and save the returned cursor after processing. Refresh older pages for changed receipts. Use `record_receipt` to mark observation and acknowledgment separately from review. Check current status, revision and digest with `get_submission_evidence`. Retrieve and verify the actual bytes independently against acceptance criteria. Only an authorized independent reviewer can record a decision with `review_work_order`. Stop at any human approval gate. Check the submitter's inbox for the completion.

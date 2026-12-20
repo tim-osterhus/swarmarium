@@ -30,6 +30,11 @@ env/
 *-shm
 *-journal
 
+# Local pairing and worker credentials
+*.token
+invitation.json
+invite.json
+
 # Local environment & editor files
 .env
 .env.*

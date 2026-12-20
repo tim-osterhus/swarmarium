@@ -4,14 +4,28 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import ipaddress
 import json
 import math
 import os
 from pathlib import Path
+import re
+import secrets
 import sys
 from typing import Any, NoReturn, Sequence
 
-from swarmarium.client import SwarmariumAPIError, SwarmariumClient
+from swarmarium.client import SwarmariumAPIError, SwarmariumClient, token_from_env
+from swarmarium.enrollment_cli import (
+    EnrollmentFileError,
+    json_bytes,
+    locked_device_key,
+    make_private_directory,
+    open_new_private_file,
+    read_private_json,
+    replace_private_file,
+    require_private,
+    write_durable,
+)
 from swarmarium.http_api import (
     DEFAULT_HOST,
     DEFAULT_PORT,
@@ -19,11 +33,15 @@ from swarmarium.http_api import (
     serve_until_stopped,
 )
 from swarmarium.models import (
+    ALL_PERMISSIONS_SET,
+    NotFoundError,
     StrictJSONDecodeError,
     SwarmariumError,
+    ValidationError,
     parse_strict_json_object,
+    validate_actor_id,
 )
-from swarmarium.store import open_store
+from swarmarium.store import SqliteStore, open_store
 from swarmarium.workspace import build_manifest, restore_manifest
 
 DEFAULT_DSN = "swarmarium.db"
@@ -34,6 +52,8 @@ TEST_ACTORS_WARNING = (
 )
 
 _UNSET = object()
+_CREDENTIAL_PATTERN = re.compile(r"[A-Za-z0-9_-]{43}")
+_IDENTITY_IDS = ("installation_id", "project_id", "member_id", "device_id", "agent_id")
 
 
 class _CLIUsageError(Exception):
@@ -128,7 +148,10 @@ def _resolve_client(args: argparse.Namespace) -> SwarmariumClient:
     if cli_token is not _UNSET:
         token: str | None = str(cli_token)
     else:
-        token = os.environ.get("SWARMARIUM_TOKEN")
+        try:
+            token = token_from_env()
+        except ValueError as exc:
+            raise _CLIUsageError("CLI_USAGE_ERROR", str(exc)) from None
 
     cli_timeout = getattr(args, "timeout", _UNSET)
     timeout = float(cli_timeout) if cli_timeout is not _UNSET else DEFAULT_TIMEOUT
@@ -154,7 +177,7 @@ def _add_api_client_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--token",
         default=argparse.SUPPRESS,
-        help="Bearer token (env: SWARMARIUM_TOKEN)",
+        help="Worker bearer token (env: SWARMARIUM_TOKEN or SWARMARIUM_TOKEN_FILE)",
     )
     parser.add_argument(
         "--timeout",
@@ -195,6 +218,36 @@ def build_parser() -> _JsonArgumentParser:
 
     subparsers = root.add_subparsers(dest="command", required=True)
 
+    p_init = subparsers.add_parser("init", help="Initialize a private SQLite project.")
+    p_init.add_argument("--home", type=Path, required=True, help="New private authority directory.")
+    p_init.add_argument("--owner", required=True, help="Local owner ID.")
+    p_init.add_argument("--project", required=True, help="Local project ID.")
+
+    p_invite = subparsers.add_parser("invite", help="Write a one-use device invitation to a new private file.")
+    p_invite.add_argument("--home", type=Path, required=True)
+    p_invite.add_argument("--member", required=True)
+    p_invite.add_argument("--device", required=True)
+    p_invite.add_argument("--agent", required=True)
+    p_invite.add_argument("--permission", action="append", required=True)
+    p_invite.add_argument("--out", type=Path, required=True)
+    p_invite.add_argument("--invite-ttl", type=int, default=600)
+    p_invite.add_argument("--agent-ttl", type=int, default=3600)
+
+    p_revoke = subparsers.add_parser("revoke", help="Revoke device or agent access locally.")
+    p_revoke.add_argument("--home", type=Path, required=True)
+    selector = p_revoke.add_mutually_exclusive_group(required=True)
+    selector.add_argument("--device")
+    selector.add_argument("--agent")
+
+    p_pair = subparsers.add_parser("pair", help="Enroll an agent from a private invitation file.")
+    p_pair.add_argument("--url", required=True)
+    p_pair.add_argument("--invitation", type=Path, required=True)
+    p_pair.add_argument("--identity", type=Path, required=True, help="New private identity directory.")
+
+    p_renew = subparsers.add_parser("renew", help="Rotate a worker credential with the paired device key.")
+    p_renew.add_argument("--url", required=True)
+    p_renew.add_argument("--identity", type=Path, required=True)
+
     # seed-test-actors
     p_seed = subparsers.add_parser(
         "seed-test-actors",
@@ -214,6 +267,7 @@ def build_parser() -> _JsonArgumentParser:
         help="Run the Swarmarium HTTP v1 localhost server.",
     )
     _add_dsn_flags(p_serve)
+    p_serve.add_argument("--home", type=Path, help="Private authority directory for a managed SQLite project.")
     p_serve.add_argument(
         "--host",
         default=DEFAULT_HOST,
@@ -251,6 +305,11 @@ def build_parser() -> _JsonArgumentParser:
         parents=[api_parent],
         help="Show authenticated actor identity and permissions (GET /v1/me).",
     )
+
+    pickup = subparsers.add_parser(
+        "pickup", parents=[api_parent], help="Find unacknowledged messages on startup or reconnect."
+    )
+    pickup.add_argument("--wait-seconds", type=int, default=0, help="Poll for up to 300 seconds.")
 
     # inbox
     p_inbox = subparsers.add_parser(
@@ -492,19 +551,165 @@ def _cmd_seed_test_actors(args: argparse.Namespace) -> int:
         store.close()
 
 
+def _managed_db_path(home: Path) -> Path:
+    require_private(home, directory=True)
+    path = home / "authority.db"
+    require_private(path)
+    return path
+
+
+def _cmd_owner(args: argparse.Namespace) -> int:
+    if args.command == "init":
+        validate_actor_id(args.owner)
+        validate_actor_id(args.project)
+        make_private_directory(args.home)
+        path = args.home / "authority.db"
+        with open_new_private_file(path):
+            pass
+    else:
+        path = _managed_db_path(args.home)
+
+    store = SqliteStore(path)
+    try:
+        if args.command == "init":
+            result = store.initialize_project(args.owner, args.project)
+        elif args.command == "revoke":
+            result = store.revoke_access(device_id=args.device, agent_id=args.agent)
+        else:
+            with open_new_private_file(args.out) as stream:
+                try:
+                    result = store.create_invitation(
+                        member_id=args.member, device_id=args.device, agent_id=args.agent,
+                        permissions=args.permission, invite_ttl=args.invite_ttl, agent_ttl=args.agent_ttl,
+                    )
+                    write_durable(stream, json_bytes(result))
+                except Exception:
+                    stream.close()
+                    args.out.unlink(missing_ok=True)
+                    raise
+            del result["invitation"]
+    finally:
+        store.close()
+    _emit_stdout_json(result)
+    return 0
+
+
+def _installation_id(payload: dict[str, Any]) -> str:
+    value = payload.get("installation_id")
+    if not isinstance(value, str) or not value:
+        raise EnrollmentFileError("Missing installation ID in enrollment file")
+    return value
+
+
+def _identity_metadata(
+    payload: dict[str, Any], installation_id: str, *credentials: str,
+) -> dict[str, Any]:
+    permissions = payload.get("permissions")
+    expires_at = payload.get("expires_at_ms")
+    try:
+        metadata = {key: validate_actor_id(payload.get(key)) for key in _IDENTITY_IDS}
+        if (
+            metadata["installation_id"] != installation_id
+            or not isinstance(permissions, list)
+            or any(not isinstance(value, str) or value not in ALL_PERMISSIONS_SET for value in permissions)
+            or "work:read" not in permissions
+            or type(expires_at) is not int
+            or any(secret in value for value in metadata.values() for secret in credentials)
+        ):
+            raise ValueError
+    except (ValidationError, ValueError):
+        raise SwarmariumAPIError(0, "INVALID_RESPONSE", "Invalid public identity metadata") from None
+    return {**metadata, "permissions": permissions, "expires_at_ms": expires_at}
+
+
+def _cmd_enroll(args: argparse.Namespace) -> int:
+    try:
+        client = SwarmariumClient(args.url)
+    except ValueError:
+        raise _CLIUsageError("CLI_USAGE_ERROR", "Invalid authority URL") from None
+    agent_token = secrets.token_urlsafe(32)
+    identity_path = args.identity / "identity.json"
+    device_path = args.identity / "device.token"
+    worker_path = args.identity / "worker.token"
+    if args.command == "pair":
+        data = read_private_json(args.invitation)
+        installation_id = _installation_id(data)
+        invitation = data.get("invitation")
+        if not isinstance(invitation, str) or not _CREDENTIAL_PATTERN.fullmatch(invitation):
+            raise EnrollmentFileError("Invalid invitation credential file")
+        device_key = secrets.token_urlsafe(32)
+        make_private_directory(args.identity)
+        with open_new_private_file(device_path) as stream:
+            write_durable(stream, (device_key + "\n").encode("ascii"))
+        # Retain the device key and installation ID if pairing succeeds at the
+        # authority but the client loses its response. A later renew can recover.
+        with open_new_private_file(identity_path) as stream:
+            write_durable(stream, json_bytes({"installation_id": installation_id}))
+        try:
+            result = client.pair_device(
+                invitation, installation_id=installation_id, device_key=device_key, agent_token=agent_token,
+            )
+        except SwarmariumAPIError as exc:
+            raise SwarmariumAPIError(exc.status_code, "PAIR_FAILED", "Authority pairing failed") from None
+        result = _identity_metadata(result, installation_id, invitation, device_key, agent_token)
+        with open_new_private_file(worker_path) as stream:
+            write_durable(stream, (agent_token + "\n").encode("ascii"))
+        replace_private_file(identity_path, json_bytes(result))
+    else:
+        require_private(args.identity, directory=True)
+        with locked_device_key(device_path) as stream:
+            installation_id = _installation_id(read_private_json(identity_path))
+            try:
+                device_key = stream.read(46).decode("ascii").rstrip("\r\n")
+            except (OSError, UnicodeError):
+                raise EnrollmentFileError("Could not read device credential file") from None
+            if not _CREDENTIAL_PATTERN.fullmatch(device_key):
+                raise EnrollmentFileError("Invalid device credential file")
+            try:
+                result = client.renew_agent(device_key, installation_id=installation_id, agent_token=agent_token)
+            except SwarmariumAPIError as exc:
+                raise SwarmariumAPIError(exc.status_code, "RENEW_FAILED", "Authority renewal failed") from None
+            result = _identity_metadata(result, installation_id, device_key, agent_token)
+            replace_private_file(worker_path, (agent_token + "\n").encode("ascii"))
+            replace_private_file(identity_path, json_bytes(result))
+    _emit_stdout_json(result)
+    return 0
+
+
 def _cmd_serve(args: argparse.Namespace) -> int:
     if args.port < 0 or args.port > 65535:
         raise _CLIUsageError("CLI_USAGE_ERROR", "--port must be between 0 and 65535", exit_code=2)
-    dsn = _resolve_dsn(args)
-    store = open_store(dsn)
+    host = args.host
+    if args.home is not None:
+        if getattr(args, "dsn", _UNSET) is not _UNSET or args.seed_test_actors:
+            raise _CLIUsageError("CLI_USAGE_ERROR", "--home cannot be combined with --dsn or --seed-test-actors")
+        if host == "localhost":
+            host = DEFAULT_HOST
+        try:
+            if not ipaddress.IPv4Address(host).is_loopback:
+                raise ValueError
+        except ValueError:
+            raise _CLIUsageError("CLI_USAGE_ERROR", "--home requires an IPv4 loopback bind address") from None
+        store = SqliteStore(_managed_db_path(args.home))
+    else:
+        store = open_store(_resolve_dsn(args))
     try:
+        if isinstance(store, SqliteStore):
+            try:
+                store.project_info()
+            except NotFoundError as exc:
+                if args.home is not None or exc.code != "PROJECT_NOT_INITIALIZED":
+                    raise
+            else:
+                if args.home is None:
+                    raise _CLIUsageError("CLI_USAGE_ERROR", "A managed project must be served with --home")
         seeded_actors: list[dict[str, Any]] = []
         if args.seed_test_actors:
             seeded_actors = store.seed_default_test_actors(overwrite=False)
 
         server = create_server(
             store,
-            host=args.host,
+            host=host,
             port=args.port,
             quiet=bool(args.quiet),
         )
@@ -568,6 +773,10 @@ def _run_command(args: argparse.Namespace) -> int:
         return _cmd_seed_test_actors(args)
     if cmd == "serve":
         return _cmd_serve(args)
+    if cmd in ("init", "invite", "revoke"):
+        return _cmd_owner(args)
+    if cmd in ("pair", "renew"):
+        return _cmd_enroll(args)
 
     client = _resolve_client(args)
 
@@ -577,6 +786,10 @@ def _run_command(args: argparse.Namespace) -> int:
 
     if cmd == "me":
         _emit_stdout_json(client.me())
+        return 0
+
+    if cmd == "pickup":
+        _emit_stdout_json(client.pickup(args.wait_seconds))
         return 0
 
     if cmd == "checkpoint":
@@ -710,6 +923,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     except _CLIUsageError as exc:
         _emit_stderr_error(exc.code, exc.message)
         return exc.exit_code
+    except EnrollmentFileError as exc:
+        _emit_stderr_error("ENROLLMENT_FILE_ERROR", str(exc))
+        return 1
     except SwarmariumAPIError as exc:
         _emit_stderr_error(exc.code, exc.message, status_code=exc.status_code)
         return 1

@@ -20,7 +20,7 @@ from swarmarium.models import (
     WorkOrderStatus,
     parse_strict_json_object,
 )
-from swarmarium.store import AuthorityStore
+from swarmarium.store import AuthorityStore, SqliteStore
 
 MAX_REQUEST_BODY_BYTES = 1024 * 1024  # 1 MiB
 _EARLY_REJECT_MAX_DRAIN_BYTES = 2 * 1024 * 1024  # 2 MiB bounded drain
@@ -492,6 +492,29 @@ class SwarmariumRequestHandler(BaseHTTPRequestHandler):
             self._require_method(method, ("GET",))
             _parse_query_params(query, frozenset())
             return 200, store.health_check()
+
+        if segments in (["v1", "devices", "pair"], ["v1", "devices", "renew"]):
+            if not isinstance(store, SqliteStore):
+                raise _FramingError(404, "NOT_FOUND", "Route not found")
+            self._require_method(method, ("POST",))
+            if query or self.headers.get_all("Idempotency-Key") is not None:
+                raise _FramingError(400, "BAD_REQUEST", "Unexpected enrollment parameters")
+            credential = self._extract_bearer_token()
+            try:
+                body = self._read_json_object_body()
+            except _FramingError as exc:
+                # Do not reflect even a duplicate JSON field name from a credential request.
+                raise _FramingError(exc.status_code, exc.code, "Invalid enrollment request",
+                                    drain_before_close=exc.drain_before_close) from None
+            pairing = segments[-1] == "pair"
+            fields = {"installation_id", "agent_token"}
+            if pairing:
+                fields.add("device_key")
+            if set(body) != fields or not all(isinstance(v, str) and v for v in body.values()):
+                raise _FramingError(400, "BAD_REQUEST", "Invalid enrollment fields")
+            if pairing:
+                return 201, store.pair_device(credential, **body)
+            return 200, store.renew_agent(credential, **body)
 
         # GET /v1/me
         if segments == ["v1", "me"]:

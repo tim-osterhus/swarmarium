@@ -8,6 +8,7 @@ import json
 import os
 import random
 import re
+import secrets
 import sqlite3
 import threading
 import time
@@ -61,6 +62,7 @@ _PG_AUTHORITY_LOCK_NAMESPACE: int = 0x53574152  # "SWAR" signed INT4 namespace
 _MAX_SAFE_SEQUENCE = (1 << 53) - 1
 _URI_SCHEME_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*)://")
 _WIN_DRIVE_URI_PATH_RE = re.compile(r"^/[A-Za-z]:[\\/]")
+_ENROLLMENT_SECRET_RE = re.compile(r"[A-Za-z0-9_-]{43}")
 
 
 def default_clock_ms() -> int:
@@ -463,12 +465,19 @@ class AuthorityStore:
         actor = self._row_to_actor(row)
         if not verify_token(token, actor.token_hash):
             raise AuthenticationError("UNAUTHORIZED", "Invalid bearer token")
-        if not actor.active:
+        if not actor.active or not self._worker_is_current(conn, actor.actor_id):
             raise AuthenticationError(
                 "ACTOR_INACTIVE",
                 f"Actor '{actor.actor_id}' is inactive",
             )
         return actor
+
+    def _worker_is_current(self, conn: Any, actor_id: str) -> bool:
+        """Check supplemental credentials if this backend enrolls workers."""
+        return True
+
+    def _require_unmanaged_actor_admin(self, conn: Any) -> None:
+        """Reject legacy actor writes when the backend uses enrollment."""
 
     @staticmethod
     def _require_permission(actor: Actor, permission: str) -> None:
@@ -481,15 +490,9 @@ class AuthorityStore:
     def _require_eligible_reviewer(
         self, conn: Any, submitter: Actor, reviewer_actor_id: str
     ) -> None:
-        ph = self._placeholder
-        with _cursor(conn) as cur:
-            cur.execute(
-                f"SELECT permissions_json FROM actors "
-                f"WHERE actor_id = {ph} AND actor_id <> {ph} AND active = 1",
-                (reviewer_actor_id, submitter.actor_id),
-            )
-            row = cur.fetchone()
-        if row is None or not {"work:read", "work:review"}.issubset(json.loads(row[0])):
+        if not self._recipient_is_eligible(
+            conn, reviewer_actor_id, submitter.actor_id, {"work:read", "work:review"}
+        ):
             raise AuthorizationError(
                 "INVALID_RECIPIENT",
                 "Recipient must be another active actor with work:read and work:review",
@@ -510,22 +513,31 @@ class AuthorityStore:
             raise AuthorizationError(
                 "INVALID_RECIPIENT", "Successor and reviewer must be different actors"
             )
+        for actor_id, required in recipients:
+            if actor_id is not None and not self._recipient_is_eligible(
+                conn, actor_id, author_id, required
+            ):
+                raise AuthorizationError(
+                    "INVALID_RECIPIENT",
+                    "Checkpoint recipients must be other active actors with the required permissions",
+                )
+
+    def _recipient_is_eligible(
+        self, conn: Any, actor_id: str, sender_id: str, required: set[str]
+    ) -> bool:
         ph = self._placeholder
         with _cursor(conn) as cur:
-            for actor_id, required in recipients:
-                if actor_id is None:
-                    continue
-                cur.execute(
-                    f"SELECT permissions_json FROM actors "
-                    f"WHERE actor_id = {ph} AND actor_id <> {ph} AND active = 1",
-                    (actor_id, author_id),
-                )
-                row = cur.fetchone()
-                if row is None or not required.issubset(json.loads(row[0])):
-                    raise AuthorizationError(
-                        "INVALID_RECIPIENT",
-                        "Checkpoint recipients must be other active actors with the required permissions",
-                    )
+            cur.execute(
+                f"SELECT permissions_json FROM actors "
+                f"WHERE actor_id = {ph} AND actor_id <> {ph} AND active = 1",
+                (actor_id, sender_id),
+            )
+            row = cur.fetchone()
+        return (
+            row is not None
+            and required.issubset(json.loads(row[0]))
+            and self._worker_is_current(conn, actor_id)
+        )
 
     def _lookup_idempotency(
         self,
@@ -739,6 +751,7 @@ class AuthorityStore:
 
         seeded: list[dict[str, Any]] = []
         with self._transaction(write=True) as conn:
+            self._require_unmanaged_actor_admin(conn)
             with _cursor(conn) as cur:
                 for spec in DEFAULT_TEST_ACTORS:
                     perms = validate_permissions(spec["permissions"])
@@ -788,6 +801,7 @@ class AuthorityStore:
 
         try:
             with self._transaction(write=True) as conn:
+                self._require_unmanaged_actor_admin(conn)
                 with _cursor(conn) as cur:
                     cur.execute(
                         f"INSERT INTO actors "
@@ -866,6 +880,7 @@ class AuthorityStore:
         now_ms = self._now_ms()
         ph = self._placeholder
         with self._transaction(write=True) as conn:
+            self._require_unmanaged_actor_admin(conn)
             with _cursor(conn) as cur:
                 cur.execute(
                     f"UPDATE actors SET permissions_json = {ph}, updated_at_ms = {ph} "
@@ -889,6 +904,7 @@ class AuthorityStore:
         now_ms = self._now_ms()
         ph = self._placeholder
         with self._transaction(write=True) as conn:
+            self._require_unmanaged_actor_admin(conn)
             with _cursor(conn) as cur:
                 cur.execute(
                     f"SELECT actor_id, display_name, token_hash, permissions_json, "
@@ -922,6 +938,7 @@ class AuthorityStore:
         now_ms = self._now_ms()
         ph = self._placeholder
         with self._transaction(write=True) as conn:
+            self._require_unmanaged_actor_admin(conn)
             with _cursor(conn) as cur:
                 cur.execute(
                     f"UPDATE actors SET active = {ph}, updated_at_ms = {ph} "
@@ -2245,6 +2262,341 @@ class SqliteStore(AuthorityStore):
     def init_schema(self) -> None:
         self._enable_wal()
         super().init_schema()
+
+    # --- Owner-managed project enrollment ---
+
+    @staticmethod
+    def _has_project(conn: sqlite3.Connection) -> bool:
+        # This table is created atomically with its project row. Legacy stores
+        # can be used without migrating their schema.
+        return conn.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'owner_installation'"
+        ).fetchone() is not None
+
+    def _project_in_txn(self, conn: sqlite3.Connection) -> dict[str, Any]:
+        if not self._has_project(conn):
+            raise NotFoundError("PROJECT_NOT_INITIALIZED", "No owner-managed project is initialized")
+        with _cursor(conn) as cur:
+            cur.execute(
+                "SELECT installation_id, project_id, owner_id FROM owner_installation WHERE singleton = 1"
+            )
+            project = _fetchone_dict(cur)
+        if project is None:
+            raise NotFoundError("PROJECT_NOT_INITIALIZED", "No owner-managed project is initialized")
+        return project
+
+    def _worker_is_current(self, conn: sqlite3.Connection, actor_id: str) -> bool:
+        if not self._has_project(conn):
+            return True
+        return conn.execute(
+            """SELECT 1 FROM enrolled_devices
+               WHERE agent_id = ? AND agent_expires_at_ms > ?
+               AND device_revoked_at_ms IS NULL AND agent_revoked_at_ms IS NULL""",
+            (actor_id, self._now_ms()),
+        ).fetchone() is not None
+
+    def _require_unmanaged_actor_admin(self, conn: sqlite3.Connection) -> None:
+        if self._has_project(conn):
+            raise ConflictError("MANAGED_PROJECT", "Use owner enrollment to manage project actors")
+
+    @staticmethod
+    def _validate_enrollment_id(value: Any, field: str) -> str:
+        try:
+            return validate_actor_id(value)
+        except ValidationError:
+            raise ValidationError(
+                "VALIDATION_ERROR",
+                f"{field} must contain 1 to 128 printable, non-whitespace ASCII characters",
+            ) from None
+
+    @staticmethod
+    def _enrollment_token_hash(value: str, field: str, *, bearer: bool = False) -> str:
+        if not isinstance(value, str) or _ENROLLMENT_SECRET_RE.fullmatch(value) is None:
+            if bearer:
+                raise AuthenticationError("UNAUTHORIZED", "Invalid enrollment credential")
+            raise ValidationError(
+                "VALIDATION_ERROR", f"{field} must be a 43-character URL-safe token"
+            )
+        return hash_token(value)
+
+    def _reserve_enrollment_hashes(self, conn: sqlite3.Connection, *token_hashes: str) -> None:
+        try:
+            conn.executemany(
+                "INSERT INTO enrollment_token_hashes (token_hash) VALUES (?)",
+                ((token_hash,) for token_hash in token_hashes),
+            )
+        except sqlite3.IntegrityError as exc:
+            if self._is_unique_violation(exc):
+                raise ConflictError(
+                    "TOKEN_CONFLICT", "Enrollment credentials cannot be reused"
+                ) from None
+            raise
+
+    @staticmethod
+    def _enrollment_metadata(
+        project: dict[str, Any], grant: dict[str, Any], expires_at_ms: int
+    ) -> dict[str, Any]:
+        return {
+            "installation_id": project["installation_id"],
+            "project_id": project["project_id"],
+            "member_id": grant["member_id"],
+            "device_id": grant["device_id"],
+            "agent_id": grant["agent_id"],
+            "permissions": json.loads(grant["permissions_json"]),
+            "expires_at_ms": expires_at_ms,
+        }
+
+    def initialize_project(self, owner_id: str, project_id: str) -> dict[str, Any]:
+        owner_id = self._validate_enrollment_id(owner_id, "owner_id")
+        project_id = self._validate_enrollment_id(project_id, "project_id")
+        installation_id = uuid.uuid4().hex
+        with self._transaction(write=True) as conn:
+            if self._has_project(conn) or conn.execute(
+                "SELECT EXISTS (SELECT 1 FROM actors) OR EXISTS (SELECT 1 FROM work_orders)"
+            ).fetchone()[0]:
+                raise ConflictError(
+                    "PROJECT_NOT_EMPTY", "Authority is initialized or contains project data"
+                )
+            conn.execute(
+                """CREATE TABLE owner_installation (
+                       singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                       installation_id TEXT NOT NULL,
+                       project_id TEXT NOT NULL,
+                       owner_id TEXT NOT NULL,
+                       created_at_ms INTEGER NOT NULL
+                   )"""
+            )
+            conn.execute(
+                """CREATE TABLE enrollment_invitations (
+                       invitation_hash TEXT PRIMARY KEY,
+                       member_id TEXT NOT NULL,
+                       device_id TEXT NOT NULL,
+                       agent_id TEXT NOT NULL,
+                       permissions_json TEXT NOT NULL,
+                       agent_ttl INTEGER NOT NULL,
+                       created_at_ms INTEGER NOT NULL,
+                       expires_at_ms INTEGER NOT NULL,
+                       paired_at_ms INTEGER,
+                       revoked_at_ms INTEGER
+                   )"""
+            )
+            conn.execute(
+                """CREATE TABLE enrolled_devices (
+                       device_id TEXT PRIMARY KEY,
+                       agent_id TEXT NOT NULL UNIQUE REFERENCES actors(actor_id),
+                       member_id TEXT NOT NULL,
+                       device_hash TEXT NOT NULL UNIQUE,
+                       agent_ttl INTEGER NOT NULL,
+                       paired_at_ms INTEGER NOT NULL,
+                       agent_expires_at_ms INTEGER NOT NULL,
+                       renewed_at_ms INTEGER,
+                       device_revoked_at_ms INTEGER,
+                       agent_revoked_at_ms INTEGER
+                   )"""
+            )
+            # Retain hashes after rotation so a spent bearer cannot be reused,
+            # including in another credential role.
+            conn.execute("CREATE TABLE enrollment_token_hashes (token_hash TEXT PRIMARY KEY)")
+            conn.execute(
+                """INSERT INTO owner_installation
+                   (singleton, installation_id, project_id, owner_id, created_at_ms)
+                   VALUES (1, ?, ?, ?, ?)""",
+                (installation_id, project_id, owner_id, self._now_ms()),
+            )
+        return {"installation_id": installation_id, "project_id": project_id, "owner_id": owner_id}
+
+    def project_info(self) -> dict[str, Any]:
+        with self._transaction() as conn:
+            return self._project_in_txn(conn)
+
+    def create_invitation(
+        self,
+        *,
+        device_id: str,
+        agent_id: str,
+        member_id: str,
+        permissions: list[str],
+        invite_ttl: int = 600,
+        agent_ttl: int = 3600,
+    ) -> dict[str, Any]:
+        device_id = self._validate_enrollment_id(device_id, "device_id")
+        agent_id = self._validate_enrollment_id(agent_id, "agent_id")
+        member_id = self._validate_enrollment_id(member_id, "member_id")
+        if not isinstance(permissions, list) or any(
+            not isinstance(p, str) or p not in ALL_PERMISSIONS_SET for p in permissions
+        ):
+            raise ValidationError(
+                "VALIDATION_ERROR", "permissions must be a list of known work permissions"
+            )
+        if "work:read" not in permissions:
+            raise ValidationError("VALIDATION_ERROR", "permissions must include work:read")
+        perms = list(validate_permissions(permissions))
+        invite_ttl = validate_strict_int(invite_ttl, "invite_ttl", min_value=1, max_value=86400)
+        agent_ttl = validate_strict_int(agent_ttl, "agent_ttl", min_value=1, max_value=86400)
+
+        invitation = secrets.token_urlsafe(32)
+        invitation_hash = hash_token(invitation)
+        with self._transaction(write=True) as conn:
+            project = self._project_in_txn(conn)
+            now_ms = self._now_ms()
+            expires_at_ms = now_ms + invite_ttl * 1000
+            conflict = conn.execute(
+                """SELECT EXISTS (SELECT 1 FROM actors WHERE actor_id = ?)
+                   OR EXISTS (SELECT 1 FROM enrolled_devices WHERE device_id = ?)
+                   OR EXISTS (
+                       SELECT 1 FROM enrollment_invitations
+                       WHERE (device_id = ? OR agent_id = ?) AND expires_at_ms > ?
+                       AND paired_at_ms IS NULL AND revoked_at_ms IS NULL
+                   )""",
+                (agent_id, device_id, device_id, agent_id, now_ms),
+            ).fetchone()[0]
+            if conflict:
+                raise ConflictError(
+                    "ENROLLMENT_CONFLICT", "Device or agent already has a pairing or active invitation"
+                )
+            self._reserve_enrollment_hashes(conn, invitation_hash)
+            conn.execute(
+                """INSERT INTO enrollment_invitations (
+                       invitation_hash, member_id, device_id, agent_id, permissions_json, agent_ttl,
+                       created_at_ms, expires_at_ms
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    invitation_hash, member_id, device_id, agent_id, canonical_json(perms),
+                    agent_ttl, now_ms, expires_at_ms,
+                ),
+            )
+        return {
+            "installation_id": project["installation_id"],
+            "project_id": project["project_id"],
+            "member_id": member_id,
+            "device_id": device_id,
+            "agent_id": agent_id,
+            "permissions": perms,
+            "expires_at_ms": expires_at_ms,
+            "agent_ttl": agent_ttl,
+            "invitation": invitation,
+        }
+
+    def pair_device(
+        self, invitation: str, *, installation_id: str, device_key: str, agent_token: str
+    ) -> dict[str, Any]:
+        installation_id = self._validate_enrollment_id(installation_id, "installation_id")
+        invitation_hash = self._enrollment_token_hash(invitation, "invitation", bearer=True)
+        device_hash = self._enrollment_token_hash(device_key, "device_key")
+        worker_hash = self._enrollment_token_hash(agent_token, "agent_token")
+        with self._transaction(write=True) as conn:
+            project = self._project_in_txn(conn)
+            if installation_id != project["installation_id"]:
+                raise AuthenticationError("UNAUTHORIZED", "Invalid enrollment credential")
+            now_ms = self._now_ms()
+            with _cursor(conn) as cur:
+                cur.execute(
+                    """SELECT invitation_hash, member_id, device_id, agent_id, permissions_json, agent_ttl
+                       FROM enrollment_invitations WHERE invitation_hash = ? AND expires_at_ms > ?
+                       AND paired_at_ms IS NULL AND revoked_at_ms IS NULL""",
+                    (invitation_hash, now_ms),
+                )
+                grant = _fetchone_dict(cur)
+            if grant is None or not verify_token(invitation, grant["invitation_hash"]):
+                raise AuthenticationError("UNAUTHORIZED", "Invalid enrollment credential")
+
+            self._reserve_enrollment_hashes(conn, device_hash, worker_hash)
+            expires_at_ms = now_ms + grant["agent_ttl"] * 1000
+            conn.execute(
+                """INSERT INTO actors (
+                       actor_id, display_name, token_hash, permissions_json, active, created_at_ms, updated_at_ms
+                   ) VALUES (?, ?, ?, ?, 1, ?, ?)""",
+                (
+                    grant["agent_id"], grant["agent_id"], worker_hash,
+                    grant["permissions_json"], now_ms, now_ms,
+                ),
+            )
+            conn.execute(
+                """INSERT INTO enrolled_devices (
+                       device_id, agent_id, member_id, device_hash, agent_ttl, paired_at_ms, agent_expires_at_ms
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    grant["device_id"], grant["agent_id"], grant["member_id"], device_hash,
+                    grant["agent_ttl"], now_ms, expires_at_ms,
+                ),
+            )
+            conn.execute(
+                "UPDATE enrollment_invitations SET paired_at_ms = ? WHERE invitation_hash = ?",
+                (now_ms, invitation_hash),
+            )
+        return self._enrollment_metadata(project, grant, expires_at_ms)
+
+    def renew_agent(self, device_key: str, *, installation_id: str, agent_token: str) -> dict[str, Any]:
+        installation_id = self._validate_enrollment_id(installation_id, "installation_id")
+        device_hash = self._enrollment_token_hash(device_key, "device_key", bearer=True)
+        worker_hash = self._enrollment_token_hash(agent_token, "agent_token")
+        with self._transaction(write=True) as conn:
+            project = self._project_in_txn(conn)
+            if installation_id != project["installation_id"]:
+                raise AuthenticationError("UNAUTHORIZED", "Invalid enrollment credential")
+            with _cursor(conn) as cur:
+                cur.execute(
+                    """SELECT e.device_hash, e.member_id, e.device_id, e.agent_id, a.permissions_json, e.agent_ttl
+                       FROM enrolled_devices AS e JOIN actors AS a ON a.actor_id = e.agent_id
+                       WHERE e.device_hash = ? AND a.active = 1
+                       AND e.device_revoked_at_ms IS NULL AND e.agent_revoked_at_ms IS NULL""",
+                    (device_hash,),
+                )
+                grant = _fetchone_dict(cur)
+            if grant is None or not verify_token(device_key, grant["device_hash"]):
+                raise AuthenticationError("UNAUTHORIZED", "Invalid enrollment credential")
+
+            now_ms = self._now_ms()
+            self._reserve_enrollment_hashes(conn, worker_hash)
+            expires_at_ms = now_ms + grant["agent_ttl"] * 1000
+            conn.execute(
+                "UPDATE actors SET token_hash = ?, updated_at_ms = ? WHERE actor_id = ?",
+                (worker_hash, now_ms, grant["agent_id"]),
+            )
+            conn.execute(
+                "UPDATE enrolled_devices SET agent_expires_at_ms = ?, renewed_at_ms = ? WHERE agent_id = ?",
+                (expires_at_ms, now_ms, grant["agent_id"]),
+            )
+        return self._enrollment_metadata(project, grant, expires_at_ms)
+
+    def revoke_access(
+        self, *, device_id: str | None = None, agent_id: str | None = None
+    ) -> dict[str, Any]:
+        if (device_id is None) == (agent_id is None):
+            raise ValidationError("VALIDATION_ERROR", "Specify exactly one device_id or agent_id")
+        selector, supplied_id = ("device_id", device_id) if device_id is not None else ("agent_id", agent_id)
+        selected_id = self._validate_enrollment_id(supplied_id, selector)
+        with self._transaction(write=True) as conn:
+            self._project_in_txn(conn)
+            now_ms = self._now_ms()
+            invitations = conn.execute(
+                f"""UPDATE enrollment_invitations SET revoked_at_ms = ?
+                    WHERE {selector} = ? AND paired_at_ms IS NULL AND revoked_at_ms IS NULL""",
+                (now_ms, selected_id),
+            ).rowcount
+            revoked_agent = conn.execute(
+                f"""UPDATE enrolled_devices SET agent_revoked_at_ms = ?
+                    WHERE {selector} = ? AND agent_revoked_at_ms IS NULL RETURNING agent_id""",
+                (now_ms, selected_id),
+            ).fetchone()
+            if revoked_agent is not None:
+                conn.execute(
+                    "UPDATE actors SET active = 0, updated_at_ms = ? WHERE actor_id = ?",
+                    (now_ms, revoked_agent[0]),
+                )
+            devices = 0
+            if device_id is not None:
+                devices = conn.execute(
+                    """UPDATE enrolled_devices SET device_revoked_at_ms = ?
+                       WHERE device_id = ? AND device_revoked_at_ms IS NULL""",
+                    (now_ms, selected_id),
+                ).rowcount
+        return {
+            selector: selected_id,
+            "revoked_invitations": invitations,
+            "revoked_agents": int(revoked_agent is not None),
+            "revoked_devices": devices,
+        }
 
     @contextmanager
     def _transaction(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:

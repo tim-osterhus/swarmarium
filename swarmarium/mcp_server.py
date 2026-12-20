@@ -11,7 +11,7 @@ from inspect import Signature, signature
 from types import UnionType
 from typing import Any, get_args, get_origin
 
-from .client import SwarmariumAPIError, SwarmariumClient
+from .client import SwarmariumAPIError, SwarmariumClient, token_from_env
 
 
 def _create_server(client: SwarmariumClient):
@@ -135,6 +135,7 @@ def _create_server(client: SwarmariumClient):
     add_tool(client.get_work_order, "Read a work order, its current lease, submissions and reviews.")
     add_tool(client.claim_work_order, "Acquire a lease using the current work order version.")
     add_tool(client.list_inbox, "Read the actor's inbox after a sequence cursor. Set sent to list sent messages.")
+    add_tool(client.pickup, "Find the first batch of unacknowledged messages on reconnect. Optional wait_seconds, 0 to 300.")
     add_tool(client.record_receipt, "Record an OBSERVED or ACKNOWLEDGED receipt for an inbox message.")
     add_tool(get_submission_evidence, "Read evidence for the exact submission revision and artifact digest.")
     add_tool(client.submit_work_order, "Submit an artifact reference, digest and test evidence under a current lease.")
@@ -157,9 +158,13 @@ def main() -> int:
         print("Swarmarium MCP accepts no command line arguments.", file=sys.stderr)
         return 2
     url = os.environ.get("SWARMARIUM_URL", "")
-    token = os.environ.get("SWARMARIUM_TOKEN", "")
-    if not url.strip() or not token.strip():
-        print("Set SWARMARIUM_URL and SWARMARIUM_TOKEN for Swarmarium MCP.", file=sys.stderr)
+    try:
+        token = token_from_env()
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    if not url.strip() or not token or not token.strip():
+        print("Set SWARMARIUM_URL and SWARMARIUM_TOKEN or SWARMARIUM_TOKEN_FILE for Swarmarium MCP.", file=sys.stderr)
         return 2
     try:
         client = SwarmariumClient(url, token)
