@@ -24,8 +24,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 BASELINE_COMMIT = "429ad1c8d191101e43463f07fd5addfb8980679b"
 BASELINE_TREE = "6e067e7248e66d2d2ad5fe8bd30553a252615270"
 
-# Baseline files that remain unchanged. The artifact verification feature updates
-# README.md and swarmarium/cli.py.
+# The verifier changed README.md and cli.py. Addressed delivery also changes
+# the HTTP API and its client. Keep pinning all remaining baseline files.
 # SHA-256 digests are recorded on LF-normalized content for Windows/Linux portability,
 # paired with `git diff HEAD -- <file>` exact working-tree verification.
 UNTOUCHED_BASELINE_FILES: tuple[str, ...] = (
@@ -33,8 +33,6 @@ UNTOUCHED_BASELINE_FILES: tuple[str, ...] = (
     "swarmarium/__init__.py",
     "swarmarium/__main__.py",
     "swarmarium/auth.py",
-    "swarmarium/client.py",
-    "swarmarium/http_api.py",
     "swarmarium/models.py",
     "tests/__init__.py",
 )
@@ -44,8 +42,6 @@ UNTOUCHED_BASELINE_SHA256_RAW_WIN: dict[str, str] = {
     "swarmarium/__init__.py": "9f693cd71c4edff29173c8d78c8295fe88f0877660ebc87930777a2944fdf9cb",
     "swarmarium/__main__.py": "f3e7a6449ce3f0da4780d0125346f1de26c5661e845bb7b56bb50163d69d8044",
     "swarmarium/auth.py": "efa7f1cec9e84ec16711baa9f7ad35e360c2acdb90e417375b110d04184fce91",
-    "swarmarium/client.py": "358f336c896c08af7609a1673f0a64b8d749728a8fabfeebcd85ced75b79391c",
-    "swarmarium/http_api.py": "10edda43892b6d8b22977ed378540b3827e8d7bca16c29945a6488b33888968b",
     "swarmarium/models.py": "113e3fee1b3fa774bef1e83af2dcbe3727121a3ce873307a2c646afc5bf066af",
     "tests/__init__.py": "717caf671b1207d6b94239c81e2b89f98e288de4aa14dc14758d3a7381eb136e",
 }

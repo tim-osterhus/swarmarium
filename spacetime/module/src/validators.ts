@@ -355,21 +355,26 @@ export function validateStatusFilter(value: unknown): string | null {
   return value;
 }
 
-export function validateActorId(value: unknown): string {
+export function validateActorId(
+  value: unknown,
+  field = 'actor_id',
+  status = 422,
+  code = 'VALIDATION_ERROR'
+): string {
   if (typeof value !== 'string' || value.length < 1 || value.length > 128) {
     throw new GatewayRejection(
-      422,
-      'VALIDATION_ERROR',
-      'actor_id must be a string between 1 and 128 characters'
+      status,
+      code,
+      `${field} must be a string between 1 and 128 characters`
     );
   }
   for (let i = 0; i < value.length; i += 1) {
     const ch = value.charCodeAt(i);
     if (ch < 0x21 || ch > 0x7e) {
       throw new GatewayRejection(
-        422,
-        'VALIDATION_ERROR',
-        'actor_id must contain only printable non-whitespace ASCII characters'
+        status,
+        code,
+        `${field} must contain only printable non-whitespace ASCII characters`
       );
     }
   }

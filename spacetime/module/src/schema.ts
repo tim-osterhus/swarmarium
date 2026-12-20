@@ -119,6 +119,44 @@ export const review = table(
   }
 );
 
+export const reviewMessage = table(
+  {
+    name: 'review_messages',
+    indexes: [
+      {
+        accessor: 'bySenderSeq',
+        algorithm: 'btree',
+        columns: ['senderActorId', 'messageId'],
+      },
+      {
+        accessor: 'byRecipientSeq',
+        algorithm: 'btree',
+        columns: ['recipientActorId', 'messageId'],
+      },
+      {
+        accessor: 'bySubmissionKind',
+        algorithm: 'btree',
+        columns: ['workOrderId', 'submissionRevision', 'kind'],
+      },
+    ],
+  },
+  {
+    messageId: t.u64().primaryKey(),
+    kind: t.string(),
+    senderActorId: t.string(),
+    recipientActorId: t.string(),
+    workOrderId: t.string(),
+    submissionRevision: t.u32(),
+    artifactRef: t.string(),
+    artifactSha256: t.string(),
+    contextRef: t.option(t.string()),
+    verdict: t.option(t.string()),
+    createdAtMs: t.i64(),
+    observedAtMs: t.option(t.i64()),
+    acknowledgedAtMs: t.option(t.i64()),
+  }
+);
+
 export const auditEvent = table(
   {
     name: 'audit_events',
@@ -171,6 +209,7 @@ const spacetimedb = schema({
   workOrder,
   submission,
   review,
+  reviewMessage,
   auditEvent,
   idempotencyRecord,
 });

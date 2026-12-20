@@ -69,12 +69,14 @@ _READ_ONLY_OPS: frozenset[str] = frozenset(
         "list_work_orders",
         "get_work_order",
         "list_audit_events",
+        "list_inbox",
         "admin_get_actor",
         "admin_list_actors",
         "admin_list_identity_bindings",
     }
 )
 _MAX_IDLE_CONNECTIONS = 16
+_MAX_SAFE_INTEGER = (1 << 53) - 1
 
 
 @dataclass(frozen=True)
@@ -636,12 +638,13 @@ class SpacetimeStore(AuthorityStore):
     def _verify_auth_before_local_validation_error(
         self,
         token_hash: str,
-        required_permission: str,
+        *required_permissions: str,
     ) -> None:
         """Preserve 401/403 precedence before raising a local 400/422 validation error."""
         _, body, _ = self._call_gateway("authenticate", token_hash, {})
         actor = self._decode_actor(body["actor"])
-        self._require_permission(actor, required_permission)
+        for permission in required_permissions:
+            self._require_permission(actor, permission)
 
     # --- Lifecycle & health ---
 
@@ -951,6 +954,65 @@ class SpacetimeStore(AuthorityStore):
             "events": [self._decode_audit_event_dict(e) for e in body["events"]],
         }
 
+    def list_inbox(
+        self,
+        token: str,
+        *,
+        after_seq: int = 0,
+        limit: int = 100,
+        sent: bool = False,
+    ) -> dict[str, Any]:
+        token_hash = _hash_actor_token(token)
+        try:
+            cursor = validate_strict_int(
+                after_seq,
+                "after_seq",
+                min_value=0,
+                max_value=_MAX_SAFE_INTEGER,
+                error_cls=BadRequestError,
+                error_code="INVALID_QUERY_PARAM",
+            )
+            page_size = validate_strict_int(
+                limit,
+                "limit",
+                min_value=1,
+                max_value=500,
+                error_cls=BadRequestError,
+                error_code="INVALID_QUERY_PARAM",
+            )
+            if not isinstance(sent, bool):
+                raise BadRequestError("INVALID_QUERY_PARAM", "sent must be a boolean")
+        except BadRequestError:
+            self._verify_auth_before_local_validation_error(token_hash, "work:read")
+            raise
+
+        _, body, _ = self._call_gateway(
+            "list_inbox", token_hash, {"after_seq": cursor, "limit": page_size, "sent": sent}
+        )
+        return body
+
+    def record_receipt(self, token: str, message_id: int, stage: str) -> MutationResult:
+        token_hash = _hash_actor_token(token)
+        try:
+            valid_id = validate_strict_int(
+                message_id,
+                "message_id",
+                min_value=1,
+                max_value=_MAX_SAFE_INTEGER,
+                error_cls=BadRequestError,
+                error_code="BAD_REQUEST",
+            )
+            if not isinstance(stage, str) or stage not in ("OBSERVED", "ACKNOWLEDGED"):
+                raise BadRequestError("BAD_REQUEST", "stage must be OBSERVED or ACKNOWLEDGED")
+        except BadRequestError:
+            self._verify_auth_before_local_validation_error(token_hash, "work:read")
+            raise
+
+        status, body, replayed = self._call_gateway(
+            "record_receipt", token_hash, {"message_id": valid_id, "stage": stage}
+        )
+        return MutationResult(status_code=status, body=body, replayed=replayed)
+
     # --- Atomic mutations ---
 
     def create_work_order(
@@ -1055,6 +1117,8 @@ class SpacetimeStore(AuthorityStore):
         artifact_sha256: str,
         test_evidence: dict[str, Any],
         idempotency_key: str | None = None,
+        reviewer_actor_id: str | None = None,
+        context_ref: str | None = None,
     ) -> MutationResult:
         token_hash = _hash_actor_token(token)
         try:
@@ -1083,8 +1147,21 @@ class SpacetimeStore(AuthorityStore):
                 allow_empty=False,
             )
             evidence_json = _canonical_utf8_json(evidence, "test_evidence")
+            try:
+                if reviewer_actor_id is not None:
+                    reviewer_actor_id = validate_actor_id(reviewer_actor_id)
+                if context_ref is not None:
+                    if reviewer_actor_id is None:
+                        raise BadRequestError("BAD_REQUEST", "context_ref requires reviewer_actor_id")
+                    context_ref = _ensure_utf8_str(
+                        validate_non_empty_str(context_ref, "context_ref", max_length=2048),
+                        "context_ref",
+                    )
+            except ValidationError as exc:
+                raise BadRequestError("BAD_REQUEST", exc.message) from exc
         except (BadRequestError, ValidationError):
-            self._verify_auth_before_local_validation_error(token_hash, "work:submit")
+            permissions = ("work:submit", "work:read") if reviewer_actor_id is not None else ("work:submit",)
+            self._verify_auth_before_local_validation_error(token_hash, *permissions)
             raise
 
         args: dict[str, Any] = {
@@ -1097,10 +1174,14 @@ class SpacetimeStore(AuthorityStore):
         }
         if idem_key is not None:
             args["idempotency_key"] = idem_key
+        if reviewer_actor_id is not None:
+            args["reviewer_actor_id"] = reviewer_actor_id
+        if context_ref is not None:
+            args["context_ref"] = context_ref
 
-        status, body, replayed = self._call_gateway(
-            "submit_work_order", token_hash, args
-        )
+        # An older module rejects this operation before any state change.
+        op = "submit_for_review" if reviewer_actor_id is not None else "submit_work_order"
+        status, body, replayed = self._call_gateway(op, token_hash, args)
         return MutationResult(
             status_code=status,
             body={

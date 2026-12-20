@@ -56,6 +56,7 @@ ConnectFn = Callable[[str], Any]
 _SQLITE_BUSY_TIMEOUT_MS = 5_000
 _SQLITE_MAX_LOCK_RETRIES = 60
 _PG_AUTHORITY_LOCK_NAMESPACE: int = 0x53574152  # "SWAR" signed INT4 namespace
+_MAX_SAFE_SEQUENCE = (1 << 53) - 1
 _URI_SCHEME_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*)://")
 _WIN_DRIVE_URI_PATH_RE = re.compile(r"^/[A-Za-z]:[\\/]")
 
@@ -287,6 +288,27 @@ class AuthorityStore:
             """,
             "CREATE INDEX IF NOT EXISTS idx_audit_events_work_order_seq ON audit_events (work_order_id, seq)",
             """
+            CREATE TABLE IF NOT EXISTS review_messages (
+                message_id BIGINT PRIMARY KEY REFERENCES audit_events(seq),
+                kind TEXT NOT NULL CHECK (kind IN ('REVIEW_REQUEST', 'REVIEW_COMPLETED')),
+                sender_actor_id TEXT NOT NULL REFERENCES actors(actor_id),
+                recipient_actor_id TEXT NOT NULL REFERENCES actors(actor_id),
+                work_order_id TEXT NOT NULL,
+                submission_revision INTEGER NOT NULL,
+                context_ref_json TEXT NULL,
+                verdict TEXT NULL CHECK (verdict IN ('APPROVE', 'REQUEST_CHANGES')),
+                observed_at_ms BIGINT NULL,
+                acknowledged_at_ms BIGINT NULL,
+                UNIQUE (work_order_id, submission_revision, kind),
+                FOREIGN KEY (work_order_id, submission_revision)
+                    REFERENCES submissions(work_order_id, revision)
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_review_messages_sender_seq "
+            "ON review_messages (sender_actor_id, message_id)",
+            "CREATE INDEX IF NOT EXISTS idx_review_messages_recipient_seq "
+            "ON review_messages (recipient_actor_id, message_id)",
+            """
             CREATE TABLE IF NOT EXISTS idempotency_records (
                 actor_id TEXT NOT NULL REFERENCES actors(actor_id),
                 action TEXT NOT NULL,
@@ -440,6 +462,23 @@ class AuthorityStore:
                 f"Actor '{actor.actor_id}' lacks required permission '{permission}'",
             )
 
+    def _require_eligible_reviewer(
+        self, conn: Any, submitter: Actor, reviewer_actor_id: str
+    ) -> None:
+        ph = self._placeholder
+        with _cursor(conn) as cur:
+            cur.execute(
+                f"SELECT permissions_json FROM actors "
+                f"WHERE actor_id = {ph} AND actor_id <> {ph} AND active = 1",
+                (reviewer_actor_id, submitter.actor_id),
+            )
+            row = cur.fetchone()
+        if row is None or not {"work:read", "work:review"}.issubset(json.loads(row[0])):
+            raise AuthorizationError(
+                "INVALID_RECIPIENT",
+                "Recipient must be another active actor with work:read and work:review",
+            )
+
     def _lookup_idempotency(
         self,
         conn: Any,
@@ -566,10 +605,13 @@ class AuthorityStore:
         action: str,
         idempotency_key: str,
         request_hash: str,
+        requires_read: bool = False,
     ) -> MutationResult | None:
         with self._transaction(write=False) as conn:
             actor = self._authenticate_in_txn(conn, token)
             self._require_permission(actor, permission)
+            if requires_read:
+                self._require_permission(actor, "work:read")
             return self._lookup_idempotency(
                 conn,
                 actor.actor_id,
@@ -976,6 +1018,128 @@ class AuthorityStore:
 
         return {"events": [self._row_to_audit_event(r).to_dict() for r in rows]}
 
+    def list_inbox(
+        self, token: str, *, after_seq: int = 0, limit: int = 100, sent: bool = False
+    ) -> dict[str, Any]:
+        ph = self._placeholder
+        with self._transaction(write=False) as conn:
+            actor = self._authenticate_in_txn(conn, token)
+            self._require_permission(actor, "work:read")
+            after_seq_val = validate_strict_int(
+                after_seq,
+                "after_seq",
+                min_value=0,
+                max_value=_MAX_SAFE_SEQUENCE,
+                error_cls=BadRequestError,
+                error_code="INVALID_QUERY_PARAM",
+            )
+            limit_val = validate_strict_int(
+                limit,
+                "limit",
+                min_value=1,
+                max_value=500,
+                error_cls=BadRequestError,
+                error_code="INVALID_QUERY_PARAM",
+            )
+            if not isinstance(sent, bool):
+                raise BadRequestError("INVALID_QUERY_PARAM", "sent must be a boolean")
+
+            actor_column = "sender_actor_id" if sent else "recipient_actor_id"
+            can_request = actor.has_permission("work:submit" if sent else "work:review")
+            can_complete = actor.has_permission("work:review" if sent else "work:submit")
+            with _cursor(conn) as cur:
+                cur.execute(
+                    f"""
+                    SELECT m.message_id, m.kind, m.sender_actor_id, m.recipient_actor_id,
+                           m.work_order_id, m.submission_revision, s.artifact_ref,
+                           s.artifact_sha256, m.context_ref_json AS context_ref, m.verdict,
+                           a.created_at_ms, m.observed_at_ms, m.acknowledged_at_ms,
+                           CASE
+                               WHEN w.latest_submission_rev > m.submission_revision THEN 'SUPERSEDED'
+                               WHEN m.kind = 'REVIEW_REQUEST' AND w.status = 'SUBMITTED' THEN 'PENDING'
+                               ELSE 'COMPLETED'
+                           END AS status
+                    FROM review_messages m
+                    JOIN work_orders w ON w.work_order_id = m.work_order_id
+                    JOIN submissions s ON s.work_order_id = m.work_order_id
+                                      AND s.revision = m.submission_revision
+                    JOIN audit_events a ON a.seq = m.message_id
+                    WHERE m.{actor_column} = {ph} AND m.message_id > {ph}
+                      AND ((m.kind = 'REVIEW_REQUEST' AND {ph})
+                           OR (m.kind = 'REVIEW_COMPLETED' AND {ph}))
+                    ORDER BY m.message_id ASC LIMIT {ph}
+                    """,
+                    (actor.actor_id, after_seq_val, can_request, can_complete, limit_val),
+                )
+                messages = _fetchall_dicts(cur)
+
+        for message in messages:
+            if message["context_ref"] is not None:
+                message["context_ref"] = json.loads(message["context_ref"])
+        return {
+            "messages": messages,
+            "next_after_seq": messages[-1]["message_id"] if messages else after_seq_val,
+        }
+
+    def record_receipt(self, token: str, message_id: int, stage: str) -> MutationResult:
+        ph = self._placeholder
+        with self._transaction(write=True) as conn:
+            actor = self._authenticate_in_txn(conn, token)
+            self._require_permission(actor, "work:read")
+            msg_id = validate_strict_int(
+                message_id,
+                "message_id",
+                min_value=1,
+                max_value=_MAX_SAFE_SEQUENCE,
+                error_cls=BadRequestError,
+                error_code="BAD_REQUEST",
+            )
+            if not isinstance(stage, str) or stage not in ("OBSERVED", "ACKNOWLEDGED"):
+                raise BadRequestError(
+                    "BAD_REQUEST", "stage must be OBSERVED or ACKNOWLEDGED"
+                )
+
+            with _cursor(conn) as cur:
+                cur.execute(
+                    f"SELECT kind, observed_at_ms, acknowledged_at_ms FROM review_messages "
+                    f"WHERE message_id = {ph} AND recipient_actor_id = {ph}",
+                    (msg_id, actor.actor_id),
+                )
+                row = cur.fetchone()
+                if row is None:
+                    raise NotFoundError("MESSAGE_NOT_FOUND", "Message was not found")
+
+                kind, observed_at_ms, acknowledged_at_ms = row
+                self._require_permission(
+                    actor, "work:review" if kind == "REVIEW_REQUEST" else "work:submit"
+                )
+                replayed = (
+                    observed_at_ms is not None
+                    if stage == "OBSERVED"
+                    else acknowledged_at_ms is not None
+                )
+                if not replayed:
+                    now_ms = self._now_ms()
+                    if observed_at_ms is None:
+                        observed_at_ms = now_ms
+                    if stage == "ACKNOWLEDGED":
+                        acknowledged_at_ms = now_ms
+                    cur.execute(
+                        f"UPDATE review_messages SET observed_at_ms = {ph}, acknowledged_at_ms = {ph} "
+                        f"WHERE message_id = {ph}",
+                        (observed_at_ms, acknowledged_at_ms, msg_id),
+                    )
+
+            return MutationResult(
+                status_code=200,
+                body={
+                    "message_id": msg_id,
+                    "observed_at_ms": observed_at_ms,
+                    "acknowledged_at_ms": acknowledged_at_ms,
+                },
+                replayed=replayed,
+            )
+
     # --- Atomic Mutations ---
 
     def create_work_order(
@@ -1308,6 +1472,8 @@ class AuthorityStore:
         artifact_sha256: str,
         test_evidence: dict[str, Any],
         idempotency_key: str | None = None,
+        reviewer_actor_id: str | None = None,
+        context_ref: str | None = None,
     ) -> MutationResult:
         action = MutationAction.SUBMIT_WORK_ORDER.value
         ph = self._placeholder
@@ -1318,6 +1484,8 @@ class AuthorityStore:
             with self._transaction(write=True) as conn:
                 actor = self._authenticate_in_txn(conn, token)
                 self._require_permission(actor, "work:submit")
+                if reviewer_actor_id is not None:
+                    self._require_permission(actor, "work:read")
 
                 idem_key = validate_idempotency_key(idempotency_key)
                 wo_id = validate_non_empty_str(
@@ -1338,17 +1506,39 @@ class AuthorityStore:
                     allow_empty=False,
                 )
 
-                req_hash = hash_request(
-                    {
-                        "action": action,
-                        "work_order_id": wo_id,
-                        "expected_version": exp_ver,
-                        "fence_token": fence,
-                        "artifact_ref": art_ref,
-                        "artifact_sha256": art_sha,
-                        "test_evidence": evidence,
-                    }
-                )
+                try:
+                    if reviewer_actor_id is not None:
+                        reviewer_actor_id = validate_actor_id(reviewer_actor_id)
+                    if context_ref is not None:
+                        if reviewer_actor_id is None:
+                            raise BadRequestError(
+                                "BAD_REQUEST", "context_ref requires reviewer_actor_id"
+                            )
+                        context_ref = validate_non_empty_str(
+                            context_ref, "context_ref", max_length=2048
+                        )
+                        context_ref.encode("utf-8")
+                except ValidationError as exc:
+                    raise BadRequestError("BAD_REQUEST", exc.message) from exc
+                except UnicodeEncodeError as exc:
+                    raise BadRequestError(
+                        "BAD_REQUEST", "context_ref must contain valid Unicode"
+                    ) from exc
+
+                request = {
+                    "action": action,
+                    "work_order_id": wo_id,
+                    "expected_version": exp_ver,
+                    "fence_token": fence,
+                    "artifact_ref": art_ref,
+                    "artifact_sha256": art_sha,
+                    "test_evidence": evidence,
+                }
+                if reviewer_actor_id is not None:
+                    request["reviewer_actor_id"] = reviewer_actor_id
+                if context_ref is not None:
+                    request["context_ref"] = context_ref
+                req_hash = hash_request(request)
                 idem_key_out = idem_key
                 req_hash_out = req_hash
 
@@ -1358,6 +1548,9 @@ class AuthorityStore:
                     )
                     if cached is not None:
                         return cached
+
+                if reviewer_actor_id is not None:
+                    self._require_eligible_reviewer(conn, actor, reviewer_actor_id)
 
                 wo = self._load_work_order(conn, wo_id, for_update=True)
 
@@ -1446,7 +1639,7 @@ class AuthorityStore:
                         ),
                     )
 
-                self._insert_audit_event(
+                audit_seq = self._insert_audit_event(
                     conn,
                     event_type=AuditEventType.WORK_ORDER_SUBMITTED.value,
                     work_order_id=wo_id,
@@ -1461,6 +1654,22 @@ class AuthorityStore:
                     },
                     created_at_ms=now_ms,
                 )
+                if reviewer_actor_id is not None:
+                    with _cursor(conn) as cur:
+                        cur.execute(
+                            f"INSERT INTO review_messages "
+                            f"(message_id, kind, sender_actor_id, recipient_actor_id, work_order_id, "
+                            f"submission_revision, context_ref_json) "
+                            f"VALUES ({ph}, 'REVIEW_REQUEST', {ph}, {ph}, {ph}, {ph}, {ph})",
+                            (
+                                audit_seq,
+                                actor.actor_id,
+                                reviewer_actor_id,
+                                wo_id,
+                                new_rev,
+                                json.dumps(context_ref) if context_ref is not None else None,
+                            ),
+                        )
 
                 updated_wo = WorkOrder(
                     work_order_id=wo.work_order_id,
@@ -1507,6 +1716,7 @@ class AuthorityStore:
                     action=action,
                     idempotency_key=idem_key_out,
                     request_hash=req_hash_out,
+                    requires_read=reviewer_actor_id is not None,
                 )
                 if recovered is not None:
                     return recovered
@@ -1668,7 +1878,7 @@ class AuthorityStore:
                         (new_status, new_version, now_ms, wo_id),
                     )
 
-                self._insert_audit_event(
+                audit_seq = self._insert_audit_event(
                     conn,
                     event_type=AuditEventType.WORK_ORDER_REVIEWED.value,
                     work_order_id=wo_id,
@@ -1683,6 +1893,17 @@ class AuthorityStore:
                     },
                     created_at_ms=now_ms,
                 )
+                with _cursor(conn) as cur:
+                    cur.execute(
+                        f"INSERT INTO review_messages "
+                        f"(message_id, kind, sender_actor_id, recipient_actor_id, work_order_id, "
+                        f"submission_revision, verdict) "
+                        f"SELECT {ph}, 'REVIEW_COMPLETED', {ph}, sender_actor_id, work_order_id, "
+                        f"submission_revision, {ph} FROM review_messages "
+                        f"WHERE work_order_id = {ph} AND submission_revision = {ph} "
+                        f"AND kind = 'REVIEW_REQUEST'",
+                        (audit_seq, actor.actor_id, valid_verdict, wo_id, sub_rev),
+                    )
 
                 updated_wo = WorkOrder(
                     work_order_id=wo.work_order_id,

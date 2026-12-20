@@ -111,6 +111,32 @@ python -m swarmarium verify "$WORK_ORDER_ID" ./artifact.patch
 
 `verify` reads the latest submission for that work order and computes the SHA-256 of the local file's exact bytes. A match exits zero and prints JSON with `work_order_id`, `submission_revision`, `artifact_sha256`, and `matches: true` on stdout. A mismatch, unreadable file, missing submission, or failed gateway read exits nonzero and prints a JSON error on stderr. The command only reads the local file and work order.
 
+## Addressed review delivery
+
+Use the same submit command with `--reviewer-actor-id reviewer-1` to request review. The optional `--context-ref` can identify a pinned procedure or other retained evidence. The submitter needs read and submit access. Choose a different active actor with read and review access. Addressing a notification grants no permissions and leaves the existing independent review policy intact. Omitting the recipient preserves the original workflow.
+
+```bash
+# Reviewer uses their own token, with SWARMARIUM_URL set to the project's gateway.
+python -m swarmarium inbox --after-seq 0 --limit 100
+# After the receiving client has inspected the request, use its message_id.
+python -m swarmarium receipt "$MESSAGE_ID" --stage OBSERVED
+python -m swarmarium receipt "$MESSAGE_ID" --stage ACKNOWLEDGED
+# Run verify on the retained artifact, then use the existing review command
+# with the current version and the exact revision and digest from the request.
+python -m swarmarium verify "$WORK_ORDER_ID" "$ARTIFACT"
+
+# Submitter uses their own token to inspect delivery and collect the decision.
+python -m swarmarium inbox --sent
+python -m swarmarium inbox
+```
+
+- **Commit and retry.** The authority stores one addressed `REVIEW_REQUEST` in the submission transaction. Reviewing that revision delivers one `REVIEW_COMPLETED` with the actual verdict back to its submitter. Reuse the same idempotency key and payload after a lost submit or review reply. Changing the address or context changes the request.
+- **Reconnect.** `GET /v1/inbox?after_seq=0&limit=100&sent=false` returns up to 500 authorized messages in increasing order. Save `next_after_seq` separately per project, actor and direction after durably handling the page. Redelivery is safe to deduplicate by project and message ID. The cursor tracks new messages. To refresh acknowledgments or status on older messages, reread those pages. Restart at zero after a grant change. Pulling never marks a message seen or wakes an agent.
+- **Receipts.** `POST /v1/inbox/{message_id}/receipt` accepts `{"stage":"OBSERVED"}` or `{"stage":"ACKNOWLEDGED"}` from the recipient. Acknowledgment includes observation. Repeats preserve the first timestamps, keyed by recipient, message and stage. Omit `Idempotency-Key` for this operation. A receipt reports what the client attests to. It leaves the work order and its audit version unchanged.
+- **Act safely.** Only act on a `PENDING` request after rechecking the current submission. Older messages can be `COMPLETED` or `SUPERSEDED`. A context reference is private to the request's participants. Ordinary work-order readers can still see submission evidence and the artifact reference. Keep credentials out of both. Retain and transfer the actual bytes separately.
+
+SQLite and PostgreSQL initialize the additional table on normal schema setup. Rebuild and publish the current [SpacetimeDB module](spacetime/README.md) before using addressed delivery. Restarting an existing database alone does not update its module. Existing submissions have no retroactive messages.
+
 ## Running the Automated Test Suite
 
 ### Local SQLite + Postgres Dialect/Mock Tests

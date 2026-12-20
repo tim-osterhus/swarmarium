@@ -96,8 +96,11 @@ def test_spacetime_full_engine_and_gateway_persistent_restart_replay_and_revocat
         artifact_ref="git://commit/full-rst-1",
         artifact_sha256=SHA_A,
         test_evidence={"pytest": "passed", "exact_n": 9007199254740993},
+        reviewer_actor_id="reviewer-1",
         idempotency_key="full-rst-submit-1",
     )
+    request, = reviewer1.list_inbox()["messages"]
+    saved_ack = reviewer1.record_receipt(request["message_id"], "ACKNOWLEDGED")
     reviewed = reviewer1.review_work_order(
         wo_id,
         expected_version=3,
@@ -109,6 +112,7 @@ def test_spacetime_full_engine_and_gateway_persistent_restart_replay_and_revocat
     )
     pre_restart_audit = reader1.get_work_order_audit(wo_id)["events"]
     assert len(pre_restart_audit) == 4
+    completion, = worker1.list_inbox()["messages"]
 
     # Phase 2: Stop BOTH HTTP gateway #1 AND spacetimedb-standalone completely.
     assert gw1.stop() == 0
@@ -133,6 +137,8 @@ def test_spacetime_full_engine_and_gateway_persistent_restart_replay_and_revocat
     assert detail_after["work_order"]["payload"]["big_int"] == 9007199254740993
     assert detail_after["submissions"][0]["test_evidence"]["exact_n"] == 9007199254740993
     assert reader2.get_work_order_audit(wo_id)["events"] == pre_restart_audit
+    assert reviewer2.record_receipt(request["message_id"], "ACKNOWLEDGED") == saved_ack
+    assert worker2.list_inbox()["messages"] == [completion]
 
     # Exact idempotent replay of ALL 4 pre-restart mutations returns identical receipts, zero duplicates.
     c_st, c_body = creator2.request(
@@ -164,6 +170,7 @@ def test_spacetime_full_engine_and_gateway_persistent_restart_replay_and_revocat
             "artifact_ref": "git://commit/full-rst-1",
             "artifact_sha256": SHA_A,
             "test_evidence": {"pytest": "passed", "exact_n": 9007199254740993},
+            "reviewer_actor_id": "reviewer-1",
         },
         idempotency_key="full-rst-submit-1",
     )
@@ -221,6 +228,10 @@ def test_spacetime_full_engine_and_gateway_persistent_restart_replay_and_revocat
     stdb.restart()
     gw3 = server_factory(dsn, seed_test_actors=False).start()
     reviewer3 = SwarmariumClient(gw3.base_url, token=tokens["reviewer-1"])
+    assert not reviewer3.list_inbox()["messages"]
+    with pytest.raises(SwarmariumAPIError) as denied:
+        reviewer3.record_receipt(request["message_id"], "ACKNOWLEDGED")
+    assert denied.value.status_code == 403
     reader3 = SwarmariumClient(gw3.base_url, token=tokens["reader-1"])
 
     with pytest.raises(SwarmariumAPIError) as rev_after_exc:

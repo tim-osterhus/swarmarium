@@ -1,13 +1,16 @@
-import { Range, type TransactionCtx } from 'spacetimedb/server';
+import { Range, type Infer, type TransactionCtx } from 'spacetimedb/server';
 import { Identity } from 'spacetimedb';
-import type { AppSchema } from './schema';
+import type { AppSchema, reviewMessage } from './schema';
 import { sha256Hex } from './crypto';
 import {
   AUDIT_EVENT_TYPE,
   GatewayRejection,
   MUTATION_ACTION,
   STREAM_KEY_GLOBAL,
+  codePointLength,
+  hasLoneSurrogate,
   parseArgsObject,
+  pyStrip,
   validateActorId,
   validateBool,
   validateControlBigInt,
@@ -82,6 +85,8 @@ type ReviewRow = {
   notes: string;
   createdAtMs: bigint;
 };
+
+type ReviewMessageRow = Infer<typeof reviewMessage.rowType>;
 
 type AuditEventRow = {
   seq: bigint;
@@ -597,6 +602,125 @@ function handleListAuditEvents(
   return okJson(200, { events: page });
 }
 
+function reviewMessagePermission(kind: string, sent: boolean): string {
+  if (kind === 'REVIEW_REQUEST') {
+    return sent ? 'work:submit' : 'work:review';
+  }
+  return sent ? 'work:review' : 'work:submit';
+}
+
+function serializeReceipt(row: ReviewMessageRow): {
+  message_id: number;
+  observed_at_ms: number | null;
+  acknowledged_at_ms: number | null;
+} {
+  return {
+    message_id: Number(row.messageId),
+    observed_at_ms: row.observedAtMs === undefined ? null : Number(row.observedAtMs),
+    acknowledged_at_ms: row.acknowledgedAtMs === undefined ? null : Number(row.acknowledgedAtMs),
+  };
+}
+
+function serializeReviewMessage(tx: TxCtx, row: ReviewMessageRow): Record<string, unknown> {
+  const wo = loadWorkOrderOr404(tx, row.workOrderId);
+  let status = 'COMPLETED';
+  if (wo.latestSubmissionRev > row.submissionRevision) {
+    status = 'SUPERSEDED';
+  } else if (row.kind === 'REVIEW_REQUEST' && wo.status === 'SUBMITTED') {
+    status = 'PENDING';
+  }
+  return {
+    ...serializeReceipt(row),
+    kind: row.kind,
+    sender_actor_id: row.senderActorId,
+    recipient_actor_id: row.recipientActorId,
+    work_order_id: row.workOrderId,
+    submission_revision: row.submissionRevision,
+    artifact_ref: row.artifactRef,
+    artifact_sha256: row.artifactSha256,
+    context_ref: row.contextRef ?? null,
+    verdict: row.verdict ?? null,
+    created_at_ms: Number(row.createdAtMs),
+    status,
+  };
+}
+
+function handleListInbox(
+  tx: TxCtx,
+  tokenHash: string,
+  args: Record<string, unknown>
+): GatewayRawResponse {
+  const { row: actorRow, permissions } = authenticateActor(tx, tokenHash);
+  requirePermission(actorRow, permissions, 'work:read');
+
+  const queryValidation = { status: 400, code: 'INVALID_QUERY_PARAM' };
+  const afterSeq = validateStrictInt(args.after_seq === undefined ? 0 : args.after_seq, 'after_seq', {
+    ...queryValidation,
+    minValue: 0,
+    maxValue: Number.MAX_SAFE_INTEGER,
+  });
+  const limit = validateStrictInt(args.limit === undefined ? 100 : args.limit, 'limit', {
+    ...queryValidation,
+    minValue: 1,
+    maxValue: 500,
+  });
+  const sent = args.sent === undefined
+    ? false
+    : validateBool(args.sent, 'sent', queryValidation.status, queryValidation.code);
+  const cursor = BigInt(afterSeq);
+  const seqRange = new Range<bigint>(
+    { tag: 'excluded', value: cursor },
+    { tag: 'unbounded' }
+  );
+  const index = sent ? tx.db.reviewMessage.bySenderSeq : tx.db.reviewMessage.byRecipientSeq;
+  const rows = [...index.filter([actorRow.actorId, seqRange])]
+    .filter((row) => row.messageId > cursor && permissions.includes(reviewMessagePermission(row.kind, sent)))
+    .sort((a, b) => (a.messageId < b.messageId ? -1 : a.messageId > b.messageId ? 1 : 0))
+    .slice(0, limit);
+  return okJson(200, {
+    messages: rows.map((row) => serializeReviewMessage(tx, row)),
+    next_after_seq: rows.length ? Number(rows[rows.length - 1].messageId) : afterSeq,
+  });
+}
+
+function handleRecordReceipt(
+  tx: TxCtx,
+  tokenHash: string,
+  args: Record<string, unknown>
+): GatewayRawResponse {
+  const { row: actorRow, permissions } = authenticateActor(tx, tokenHash);
+  requirePermission(actorRow, permissions, 'work:read');
+
+  const messageId = validateStrictInt(args.message_id, 'message_id', {
+    status: 400,
+    code: 'BAD_REQUEST',
+    minValue: 1,
+    maxValue: Number.MAX_SAFE_INTEGER,
+  });
+  const stage = args.stage;
+  if (stage !== 'OBSERVED' && stage !== 'ACKNOWLEDGED') {
+    throw new GatewayRejection(400, 'BAD_REQUEST', 'stage must be OBSERVED or ACKNOWLEDGED');
+  }
+  const row = tx.db.reviewMessage.messageId.find(BigInt(messageId));
+  if (!row || row.recipientActorId !== actorRow.actorId) {
+    throw new GatewayRejection(404, 'MESSAGE_NOT_FOUND', 'Review message was not found');
+  }
+  requirePermission(actorRow, permissions, reviewMessagePermission(row.kind, false));
+
+  const observed = stage === 'OBSERVED';
+  const existing = observed ? row.observedAtMs : row.acknowledgedAtMs;
+  if (existing !== undefined) {
+    return okJson(200, serializeReceipt(row), true);
+  }
+  const nowMs = tx.timestamp.toMillis();
+  const updated = tx.db.reviewMessage.messageId.update({
+    ...row,
+    observedAtMs: row.observedAtMs ?? nowMs,
+    acknowledgedAtMs: observed ? row.acknowledgedAtMs : nowMs,
+  });
+  return okJson(200, serializeReceipt(updated));
+}
+
 function handleCreateWorkOrder(
   tx: TxCtx,
   tokenHash: string,
@@ -802,11 +926,15 @@ function handleClaimWorkOrder(
 function handleSubmitWorkOrder(
   tx: TxCtx,
   tokenHash: string,
-  args: Record<string, unknown>
+  args: Record<string, unknown>,
+  addressed = false
 ): GatewayRawResponse {
   const action = MUTATION_ACTION.SUBMIT_WORK_ORDER;
   const { row: actorRow, permissions } = authenticateActor(tx, tokenHash);
   requirePermission(actorRow, permissions, 'work:submit');
+  if (addressed) {
+    requirePermission(actorRow, permissions, 'work:read');
+  }
 
   const idemKey = validateIdempotencyKey(args.idempotency_key);
   const woId = validateNonEmptyStr(args.work_order_id, 'work_order_id', 128);
@@ -821,13 +949,48 @@ function handleSubmitWorkOrder(
     allowEmpty: false,
   });
 
-  const requestHash = sha256Hex(
-    JSON.stringify([action, woId, expVer.toString(), fence.toString(), artRef, artSha, testEvidenceJson])
-  );
+  const reviewer = addressed
+    ? validateActorId(args.reviewer_actor_id, 'reviewer_actor_id', 400, 'BAD_REQUEST')
+    : undefined;
+  const contextRef = args.context_ref ?? undefined;
+  if (!addressed && args.reviewer_actor_id != null) {
+    throw new GatewayRejection(400, 'BAD_REQUEST', 'Addressed submissions require submit_for_review');
+  }
+  if (contextRef !== undefined) {
+    if (reviewer === undefined) {
+      throw new GatewayRejection(400, 'BAD_REQUEST', 'context_ref requires reviewer_actor_id');
+    }
+    if (
+      typeof contextRef !== 'string' || pyStrip(contextRef).length === 0 ||
+      codePointLength(contextRef) > 2048 || hasLoneSurrogate(contextRef)
+    ) {
+      throw new GatewayRejection(400, 'BAD_REQUEST', 'context_ref must be a non-empty UTF-8 string of at most 2048 characters');
+    }
+  }
+
+  const requestFields = [action, woId, expVer.toString(), fence.toString(), artRef, artSha, testEvidenceJson];
+  if (reviewer !== undefined) {
+    requestFields.push(reviewer);
+  }
+  if (contextRef !== undefined) {
+    requestFields.push(contextRef);
+  }
+  const requestHash = sha256Hex(JSON.stringify(requestFields));
   if (idemKey !== null) {
     const cached = lookupIdempotency(tx, actorRow.actorId, action, idemKey, requestHash);
     if (cached !== null) {
       return cached;
+    }
+  }
+
+  if (reviewer !== undefined) {
+    const recipient = tx.db.actor.actorId.find(reviewer);
+    const recipientPermissions = recipient?.active ? parseActorPermissions(recipient.permissionsJson) : [];
+    if (
+      reviewer === actorRow.actorId ||
+      !recipientPermissions.includes('work:read') || !recipientPermissions.includes('work:review')
+    ) {
+      throw new GatewayRejection(403, 'INVALID_RECIPIENT', 'Reviewer must be another active actor with work:read and work:review');
     }
   }
 
@@ -911,6 +1074,24 @@ function handleSubmitWorkOrder(
     },
     createdAtMs: nowMsBig,
   });
+
+  if (reviewer !== undefined) {
+    tx.db.reviewMessage.insert({
+      messageId: seq,
+      kind: 'REVIEW_REQUEST',
+      senderActorId: actorRow.actorId,
+      recipientActorId: reviewer,
+      workOrderId: woId,
+      submissionRevision: newRev,
+      artifactRef: artRef,
+      artifactSha256: artSha,
+      contextRef,
+      verdict: undefined,
+      createdAtMs: nowMsBig,
+      observedAtMs: undefined,
+      acknowledgedAtMs: undefined,
+    });
+  }
 
   const bodyJson = JSON.stringify({
     work_order: serializeWorkOrder(updatedWo),
@@ -1053,6 +1234,25 @@ function handleReviewWorkOrder(
     },
     createdAtMs: nowMsBig,
   });
+
+  const [request] = tx.db.reviewMessage.bySubmissionKind.filter([woId, matchedSubRev, 'REVIEW_REQUEST']);
+  if (request) {
+    tx.db.reviewMessage.insert({
+      messageId: seq,
+      kind: 'REVIEW_COMPLETED',
+      senderActorId: actorRow.actorId,
+      recipientActorId: request.senderActorId,
+      workOrderId: woId,
+      submissionRevision: matchedSubRev,
+      artifactRef: latestSub.artifactRef,
+      artifactSha256: artSha,
+      contextRef: undefined,
+      verdict,
+      createdAtMs: nowMsBig,
+      observedAtMs: undefined,
+      acknowledgedAtMs: undefined,
+    });
+  }
 
   const bodyJson = JSON.stringify({
     work_order: serializeWorkOrder(updatedWo),
@@ -1377,12 +1577,18 @@ export function dispatchGatewayInTx(
       return handleGetWorkOrder(tx, tokenHash, args);
     case 'list_audit_events':
       return handleListAuditEvents(tx, tokenHash, args);
+    case 'list_inbox':
+      return handleListInbox(tx, tokenHash, args);
+    case 'record_receipt':
+      return handleRecordReceipt(tx, tokenHash, args);
     case 'create_work_order':
       return handleCreateWorkOrder(tx, tokenHash, args);
     case 'claim_work_order':
       return handleClaimWorkOrder(tx, tokenHash, args);
     case 'submit_work_order':
       return handleSubmitWorkOrder(tx, tokenHash, args);
+    case 'submit_for_review':
+      return handleSubmitWorkOrder(tx, tokenHash, args, true);
     case 'review_work_order':
       return handleReviewWorkOrder(tx, tokenHash, args);
     case 'admin_seed_actors':

@@ -194,6 +194,29 @@ class SwarmariumClient:
         _, body = self.request("GET", "/v1/me")
         return body
 
+    def list_inbox(
+        self,
+        *,
+        after_seq: int = 0,
+        limit: int = 100,
+        sent: bool = False,
+    ) -> dict[str, Any]:
+        _, body = self.request(
+            "GET",
+            "/v1/inbox",
+            query={"after_seq": after_seq, "limit": limit, "sent": sent},
+        )
+        return body
+
+    def record_receipt(self, message_id: int, stage: str) -> dict[str, Any]:
+        encoded_id = urllib.parse.quote(str(message_id), safe="")
+        _, body = self.request(
+            "POST",
+            f"/v1/inbox/{encoded_id}/receipt",
+            body={"stage": stage},
+        )
+        return body
+
     def create_work_order(
         self,
         title: str,
@@ -269,18 +292,25 @@ class SwarmariumClient:
         test_evidence: dict[str, Any],
         *,
         idempotency_key: str | None = None,
+        reviewer_actor_id: str | None = None,
+        context_ref: str | None = None,
     ) -> dict[str, Any]:
         encoded_id = urllib.parse.quote(work_order_id, safe="")
+        req_body: dict[str, Any] = {
+            "expected_version": expected_version,
+            "fence_token": fence_token,
+            "artifact_ref": artifact_ref,
+            "artifact_sha256": artifact_sha256,
+            "test_evidence": test_evidence,
+        }
+        if reviewer_actor_id is not None:
+            req_body["reviewer_actor_id"] = reviewer_actor_id
+        if context_ref is not None:
+            req_body["context_ref"] = context_ref
         _, body = self.request(
             "POST",
             f"/v1/work-orders/{encoded_id}/submit",
-            body={
-                "expected_version": expected_version,
-                "fence_token": fence_token,
-                "artifact_ref": artifact_ref,
-                "artifact_sha256": artifact_sha256,
-                "test_evidence": test_evidence,
-            },
+            body=req_body,
             idempotency_key=idempotency_key,
         )
         return body

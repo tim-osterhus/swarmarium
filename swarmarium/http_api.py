@@ -32,6 +32,7 @@ DEFAULT_LIST_LIMIT = 100
 MAX_LIST_LIMIT = 500
 DEFAULT_AUDIT_LIMIT = 500
 MAX_AUDIT_LIMIT = 1000
+_MAX_INBOX_SEQUENCE = (1 << 53) - 1
 
 _VALID_STATUSES = frozenset(s.value for s in WorkOrderStatus)
 _NON_NEG_INT_RE = re.compile(r"^[0-9]+$")
@@ -53,6 +54,8 @@ _SUBMIT_BODY_FIELDS: frozenset[str] = frozenset(
         "artifact_ref",
         "artifact_sha256",
         "test_evidence",
+        "reviewer_actor_id",
+        "context_ref",
     }
 )
 _REVIEW_BODY_FIELDS: frozenset[str] = frozenset(
@@ -64,6 +67,7 @@ _REVIEW_BODY_FIELDS: frozenset[str] = frozenset(
         "notes",
     }
 )
+_RECEIPT_BODY_FIELDS: frozenset[str] = frozenset({"stage"})
 
 
 class _FramingError(Exception):
@@ -124,13 +128,14 @@ def _parse_query_params(
 
 
 def _parse_non_neg_int_param(name: str, raw: str, *, min_value: int = 0, max_value: int | None = None) -> int:
-    if not _NON_NEG_INT_RE.match(raw):
+    try:
+        value = _parse_non_neg_int(raw)
+    except ValueError as exc:
         raise _FramingError(
             400,
             "INVALID_QUERY_PARAM",
             f"Query parameter {name!r} must be a non-negative integer",
-        )
-    value = int(raw)
+        ) from exc
     if value < min_value:
         raise _FramingError(
             400,
@@ -144,6 +149,12 @@ def _parse_non_neg_int_param(name: str, raw: str, *, min_value: int = 0, max_val
             f"Query parameter {name!r} must be <= {max_value}",
         )
     return value
+
+
+def _parse_non_neg_int(raw: str) -> int:
+    if _NON_NEG_INT_RE.fullmatch(raw) is None:
+        raise ValueError("Expected a non-negative integer")
+    return int(raw.lstrip("0") or "0")
 
 
 def _parse_bool_param(name: str, raw: str) -> bool:
@@ -490,6 +501,45 @@ class SwarmariumRequestHandler(BaseHTTPRequestHandler):
             actor = store.authenticate(token)
             return 200, actor.to_public_dict()
 
+        # GET /v1/inbox
+        if segments == ["v1", "inbox"]:
+            self._require_method(method, ("GET",))
+            token = self._extract_bearer_token()
+            params = _parse_query_params(query, frozenset({"after_seq", "limit", "sent"}))
+            after_seq = _parse_non_neg_int_param(
+                "after_seq",
+                params.get("after_seq", "0"),
+                max_value=_MAX_INBOX_SEQUENCE,
+            )
+            limit = _parse_non_neg_int_param(
+                "limit",
+                params.get("limit", str(DEFAULT_LIST_LIMIT)),
+                min_value=1,
+                max_value=MAX_LIST_LIMIT,
+            )
+            sent = _parse_bool_param("sent", params.get("sent", "false"))
+            return 200, store.list_inbox(token, after_seq=after_seq, limit=limit, sent=sent)
+
+        # POST /v1/inbox/{message_id}/receipt
+        if len(segments) == 4 and segments[:2] == ["v1", "inbox"] and segments[3] == "receipt":
+            self._require_method(method, ("POST",))
+            token = self._extract_bearer_token()
+            _parse_query_params(query, frozenset())
+            if self.headers.get_all("Idempotency-Key") is not None:
+                raise _FramingError(
+                    400,
+                    "INVALID_IDEMPOTENCY_KEY",
+                    "Idempotency-Key is not supported on receipts",
+                )
+            try:
+                message_id = _parse_non_neg_int(segments[2])
+            except ValueError as exc:
+                raise _FramingError(400, "BAD_REQUEST", "Invalid message ID") from exc
+            body = self._read_json_object_body()
+            _validate_allowed_body_fields(body, _RECEIPT_BODY_FIELDS)
+            result = store.record_receipt(token, message_id, body.get("stage"))
+            return result.status_code, result.body
+
         # GET|POST /v1/work-orders
         if segments == ["v1", "work-orders"]:
             self._require_method(method, ("GET", "POST"))
@@ -598,6 +648,11 @@ class SwarmariumRequestHandler(BaseHTTPRequestHandler):
                 idem_key = self._extract_idempotency_key()
                 body = self._read_json_object_body()
                 _validate_allowed_body_fields(body, _SUBMIT_BODY_FIELDS)
+                address = {
+                    field: body[field]
+                    for field in ("reviewer_actor_id", "context_ref")
+                    if body.get(field) is not None
+                }
                 result = store.submit_work_order(
                     token,
                     work_order_id,
@@ -607,6 +662,7 @@ class SwarmariumRequestHandler(BaseHTTPRequestHandler):
                     artifact_sha256=body.get("artifact_sha256"),  # type: ignore[arg-type]
                     test_evidence=body.get("test_evidence"),  # type: ignore[arg-type]
                     idempotency_key=idem_key,
+                    **address,
                 )
                 return result.status_code, result.body
 

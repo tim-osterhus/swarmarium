@@ -644,6 +644,7 @@ def test_spacetime_simulated_lost_http_response_idempotent_replay_and_mismatch(
                 artifact_ref="git://lost-submit",
                 artifact_sha256=SHA_A,
                 test_evidence={"ok": True},
+                reviewer_actor_id="reviewer-1",
                 idempotency_key="lost-http-submit-1",
             )
         assert lost_submit.value.code == "CONNECTION_ERROR"
@@ -656,11 +657,24 @@ def test_spacetime_simulated_lost_http_response_idempotent_replay_and_mismatch(
             artifact_ref="git://lost-submit",
             artifact_sha256=SHA_A,
             test_evidence={"ok": True},
+            reviewer_actor_id="reviewer-1",
             idempotency_key="lost-http-submit-1",
         )
         assert replayed_submit["work_order"]["version"] == 3
         assert replayed_submit["submission"]["revision"] == 1
         assert len(reader.get_work_order_audit(committed_wo_id)["events"]) == 3
+        request, = reviewer_proxy.list_inbox()["messages"]
+        assert request["work_order_id"] == committed_wo_id
+        assert request["status"] == "PENDING"
+
+        proxy.arm_drop_next_response()
+        with pytest.raises(SwarmariumAPIError) as lost_ack:
+            reviewer_proxy.record_receipt(request["message_id"], "ACKNOWLEDGED")
+        assert lost_ack.value.code == "CONNECTION_ERROR"
+        proxy.wait_until_response_dropped()
+        original, = worker_proxy.list_inbox(sent=True)["messages"]
+        ack = reviewer_proxy.record_receipt(request["message_id"], "ACKNOWLEDGED")
+        assert original["acknowledged_at_ms"] == ack["acknowledged_at_ms"] is not None
 
         # 4. REVIEW with simulated lost HTTP response + mismatch check.
         proxy.arm_drop_next_response()
@@ -689,6 +703,9 @@ def test_spacetime_simulated_lost_http_response_idempotent_replay_and_mismatch(
         assert replayed_review["work_order"]["status"] == "APPROVED"
         assert replayed_review["work_order"]["version"] == 4
         assert len(reader.get_work_order_audit(committed_wo_id)["events"]) == 4
+        completion, = worker_proxy.list_inbox()["messages"]
+        assert completion["work_order_id"] == committed_wo_id
+        assert completion["verdict"] == "APPROVE"
 
         with pytest.raises(SwarmariumAPIError) as mm_review:
             reviewer_proxy.review_work_order(

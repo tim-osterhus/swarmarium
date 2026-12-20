@@ -250,6 +250,35 @@ def build_parser() -> _JsonArgumentParser:
         help="Show authenticated actor identity and permissions (GET /v1/me).",
     )
 
+    # inbox
+    p_inbox = subparsers.add_parser(
+        "inbox",
+        parents=[api_parent],
+        help="Pull addressed review messages.",
+    )
+    p_inbox.add_argument(
+        "--after-seq",
+        type=int,
+        default=0,
+        help="Return messages strictly after this sequence number.",
+    )
+    p_inbox.add_argument("--limit", type=int, default=100, help="Maximum messages to return.")
+    p_inbox.add_argument("--sent", action="store_true", help="List messages you sent.")
+
+    # receipt
+    p_receipt = subparsers.add_parser(
+        "receipt",
+        parents=[api_parent],
+        help="Record a receipt for a received review message.",
+    )
+    p_receipt.add_argument("message_id", type=int, metavar="MESSAGE_ID", help="Inbox message ID.")
+    p_receipt.add_argument(
+        "--stage",
+        choices=("OBSERVED", "ACKNOWLEDGED"),
+        required=True,
+        help="Receipt stage.",
+    )
+
     # create
     p_create = subparsers.add_parser(
         "create",
@@ -354,6 +383,8 @@ def build_parser() -> _JsonArgumentParser:
         required=True,
         help="Structured JSON object containing test evidence.",
     )
+    p_submit.add_argument("--reviewer-actor-id", help="Send a review request to this actor.")
+    p_submit.add_argument("--context-ref", help="Context reference to include with the request.")
 
     # review
     p_review = subparsers.add_parser(
@@ -522,6 +553,16 @@ def _run_command(args: argparse.Namespace) -> int:
         _emit_stdout_json(client.me())
         return 0
 
+    if cmd == "inbox":
+        _emit_stdout_json(
+            client.list_inbox(after_seq=args.after_seq, limit=args.limit, sent=args.sent)
+        )
+        return 0
+
+    if cmd == "receipt":
+        _emit_stdout_json(client.record_receipt(args.message_id, args.stage))
+        return 0
+
     if cmd == "create":
         payload = (
             _parse_json_object_arg("--payload", args.payload)
@@ -574,6 +615,8 @@ def _run_command(args: argparse.Namespace) -> int:
             artifact_sha256=args.artifact_sha256,
             test_evidence=test_evidence,
             idempotency_key=args.idempotency_key,
+            reviewer_actor_id=args.reviewer_actor_id,
+            context_ref=args.context_ref,
         )
         _emit_stdout_json(result)
         return 0
