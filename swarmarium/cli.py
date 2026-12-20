@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -288,6 +289,15 @@ def build_parser() -> _JsonArgumentParser:
     )
     p_get.add_argument("work_order_id", help="Work order ID.")
 
+    # verify
+    p_verify = subparsers.add_parser(
+        "verify",
+        parents=[api_parent],
+        help="Verify a local file against the latest submitted artifact.",
+    )
+    p_verify.add_argument("work_order_id", help="Work order ID.")
+    p_verify.add_argument("file", help="Local artifact file to verify.")
+
     # claim
     p_claim = subparsers.add_parser(
         "claim",
@@ -461,6 +471,39 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         store.close()
 
 
+def _cmd_verify(client: SwarmariumClient, work_order_id: str, file: str) -> int:
+    result = client.get_work_order(work_order_id)
+    submission = max(result["submissions"], key=lambda item: item["revision"], default=None)
+    if submission is None:
+        _emit_stderr_error("NO_SUBMISSION", f"Work order {work_order_id!r} has no submission")
+        return 1
+
+    revision = submission["revision"]
+    expected_digest = submission["artifact_sha256"]
+    try:
+        with open(file, "rb") as artifact:
+            digest = hashlib.file_digest(artifact, "sha256").hexdigest()
+    except OSError as exc:
+        _emit_stderr_error("ARTIFACT_READ_ERROR", str(exc))
+        return 1
+
+    if digest != expected_digest:
+        _emit_stderr_error(
+            "ARTIFACT_SHA256_MISMATCH",
+            f"SHA-256 mismatch for submission revision {revision}: "
+            f"expected {expected_digest}, got {digest}",
+        )
+        return 1
+
+    _emit_stdout_json({
+        "work_order_id": work_order_id,
+        "submission_revision": revision,
+        "artifact_sha256": digest,
+        "matches": True,
+    })
+    return 0
+
+
 def _run_command(args: argparse.Namespace) -> int:
     cmd = args.command
 
@@ -507,6 +550,9 @@ def _run_command(args: argparse.Namespace) -> int:
     if cmd == "get":
         _emit_stdout_json(client.get_work_order(args.work_order_id))
         return 0
+
+    if cmd == "verify":
+        return _cmd_verify(client, args.work_order_id, args.file)
 
     if cmd == "claim":
         result = client.claim_work_order(

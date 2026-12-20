@@ -7,6 +7,7 @@ Covers ratified Swarmarium core v1.0 requirements 1-11.
 from __future__ import annotations
 
 import errno
+import hashlib
 import http.client
 import json
 import sys
@@ -21,7 +22,7 @@ import pytest
 from swarmarium.client import SwarmariumAPIError, SwarmariumClient
 from swarmarium.http_api import create_server
 from swarmarium.store import open_store
-from tests.conftest import ManagedServer, run_cli_json
+from tests.conftest import ManagedServer, run_cli, run_cli_json
 
 SHA_1 = "1" * 64
 SHA_2 = "2" * 64
@@ -332,6 +333,101 @@ def test_e2e_cli_lifecycle_restart_durability_and_idempotency(
         assert store_after.snapshot_actor_permissions() == perms_before
     finally:
         store_after.close()
+
+
+def test_e2e_cli_verify_latest_submission(
+    backend_dsn: tuple[str, str],
+    server_factory: Callable[..., ManagedServer],
+    tmp_path: Path,
+) -> None:
+    _backend, dsn = backend_dsn
+    tokens = _seed_via_cli(dsn)
+    url = server_factory(dsn, seed_test_actors=False).start().base_url
+    creator = SwarmariumClient(url, token=tokens["creator-1"])
+    worker = SwarmariumClient(url, token=tokens["worker-a"])
+    reviewer = SwarmariumClient(url, token=tokens["reviewer-1"])
+    reader = SwarmariumClient(url, token=tokens["reader-1"])
+    env = {"SWARMARIUM_URL": url, "SWARMARIUM_TOKEN": tokens["reader-1"]}
+
+    old_bytes = b"\x00artifact\n\xff"
+    latest_bytes = b"\x00artifact\r\n\xff"
+    old_file = tmp_path / "old.patch"
+    latest_file = tmp_path / "latest.patch"
+    old_file.write_bytes(old_bytes)
+    latest_file.write_bytes(latest_bytes)
+    old_digest = hashlib.sha256(old_bytes).hexdigest()
+    latest_digest = hashlib.sha256(latest_bytes).hexdigest()
+
+    created = creator.create_work_order(title="Verify local artifact")
+    wo_id = created["work_order"]["work_order_id"]
+    args = ["verify", wo_id]
+    initial_audit = reader.get_work_order_audit(wo_id)
+    no_submission = run_cli([*args, str(latest_file)], env=env)
+    assert no_submission.returncode == 1
+    assert no_submission.stdout == ""
+    assert json.loads(no_submission.stderr)["error"]["code"] == "NO_SUBMISSION"
+    assert reader.get_work_order_audit(wo_id) == initial_audit
+
+    worker.claim_work_order(wo_id, expected_version=1)
+    worker.submit_work_order(
+        wo_id,
+        expected_version=2,
+        fence_token=1,
+        artifact_ref="git://old",
+        artifact_sha256=old_digest,
+        test_evidence={"ok": True},
+    )
+    reviewer.review_work_order(
+        wo_id,
+        expected_version=3,
+        submission_revision=1,
+        artifact_sha256=old_digest,
+        verdict="REQUEST_CHANGES",
+    )
+    worker.claim_work_order(wo_id, expected_version=4)
+    submitted = worker.submit_work_order(
+        wo_id,
+        expected_version=5,
+        fence_token=2,
+        artifact_ref="git://latest",
+        artifact_sha256=latest_digest,
+        test_evidence={"ok": True},
+    )
+    store = open_store(dsn)
+    try:
+        store.revoke_actor_permission("reviewer-1", "work:read")
+    finally:
+        store.close()
+    submitted_audit = reader.get_work_order_audit(wo_id)
+
+    _, verified, stderr = run_cli_json([*args, str(latest_file)], env=env)
+    assert stderr == ""
+    assert verified == {
+        "work_order_id": wo_id,
+        "submission_revision": 2,
+        "artifact_sha256": latest_digest,
+        "matches": True,
+    }
+
+    missing_file = tmp_path / "missing.patch"
+    for tail, code in (
+        ([str(old_file)], "ARTIFACT_SHA256_MISMATCH"),
+        ([str(missing_file)], "ARTIFACT_READ_ERROR"),
+        ([str(latest_file), "--token", tokens["reviewer-1"]], "PERMISSION_DENIED"),
+    ):
+        failed = run_cli([*args, *tail], env=env)
+        assert failed.returncode == 1
+        assert failed.stdout == ""
+        error = json.loads(failed.stderr)["error"]
+        assert error["code"] == code
+        if code == "PERMISSION_DENIED":
+            assert error["status_code"] == 403
+
+    assert reader.get_work_order(wo_id)["work_order"] == submitted["work_order"]
+    assert reader.get_work_order_audit(wo_id) == submitted_audit
+    assert old_file.read_bytes() == old_bytes
+    assert latest_file.read_bytes() == latest_bytes
+    assert not missing_file.exists()
 
 
 def test_e2e_http_auth_framing_idempotency_mismatch_and_cli_errors(

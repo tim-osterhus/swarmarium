@@ -99,6 +99,16 @@ python -m swarmarium audit --work-order-id <WO_ID> --token swarm-test-reader-1
 
 On Windows PowerShell, set `$env:SWARMARIUM_URL = "http://127.0.0.1:8000"`. Note that Windows PowerShell 5.1 strips unescaped inner double quotes passed to native executables, so escape inner quotes (e.g. `--payload '{\"priority\":\"high\"}'`); PowerShell 7.3+ and Bash accept `'{"priority":"high"}'` directly.
 
+### Verify a Local Artifact
+
+Set `WORK_ORDER_ID` to the work order ID and `SWARMARIUM_TOKEN` to a bearer token with `work:read` permission. Use `SWARMARIUM_URL` or `--url` to select the gateway.
+
+```bash
+python -m swarmarium verify "$WORK_ORDER_ID" ./artifact.patch
+```
+
+`verify` reads the latest submission for that work order and computes the SHA-256 of the local file's exact bytes. A match exits zero and prints JSON with `work_order_id`, `submission_revision`, `artifact_sha256`, and `matches: true` on stdout. A mismatch, unreadable file, missing submission, or failed gateway read exits nonzero and prints a JSON error on stderr. The command only reads the local file and work order.
+
 ## Running the Automated Test Suite
 
 ### Local SQLite + Postgres Dialect/Mock Tests
