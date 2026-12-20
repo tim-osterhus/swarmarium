@@ -2,6 +2,8 @@
 
 Swarmarium Core is an authoritative, transactional work-order control plane for multi-agent execution. It uses **Python 3.11+ stdlib only** for local SQLite operation and supports **PostgreSQL 14+** via an optional `psycopg` (v3) or `psycopg2` (v2) driver.
 
+This README covers the current work-order core. The [product v1.0 specification](docs/swarmarium-v1.0.md) includes future release targets. See the [North Star](docs/swarmarium-north-star.txt), [architecture](docs/architecture-decision.md), [roadmap](docs/ROADMAP.md) and [research index](docs/README.md). The [SpacetimeDB experiment](spacetime/README.md) documents the additional backend used in the three-machine pilot.
+
 ## Core Guarantees
 
 - **Authoritative Lifecycle**: Strictly enforced transitions (`OPEN -> CLAIMED -> SUBMITTED -> APPROVED | CHANGES_REQUESTED`) backed by transactional storage.
@@ -140,11 +142,9 @@ python -m pytest -v -rs -k "revoked_replay or permission_side_effects"
 python -m pytest -v -rs -k postgres_store
 ```
 
-### Alpha Cloud Linux / PostgreSQL 14+ End-to-End Verification (Pending & Required)
+### Live PostgreSQL verification
 
-Live Linux / PostgreSQL 14+ execution has **NOT** been run on the local Windows host (where `psycopg`/`psycopg2` and a live PostgreSQL server are absent); **Alpha Cloud Linux/PostgreSQL verification is pending and required** before sign-off on PostgreSQL deployment.
-
-To execute the exact same store invariants (including R1 commit-order and R2 read-snapshot regressions) and real localhost HTTP/CLI E2E suite against a live PostgreSQL 14+ instance:
+Run the store invariants, commit-order and read-snapshot regressions and localhost HTTP/CLI suite against a disposable PostgreSQL 14+ instance. Verify the target Linux environment separately before deployment.
 
 1. Install a PostgreSQL Python driver in your test environment:
 
@@ -162,12 +162,12 @@ python -m pytest -v -rs
 
 Each PostgreSQL test creates an isolated disposable schema (`swarmarium_test_<uuid12>`), passes `?options=-csearch_path%3D<schema>` to both in-process `PostgresStore` instances and `python -m swarmarium` subprocesses (`seed-test-actors`, `serve`), and tears it down unconditionally with `DROP SCHEMA IF EXISTS "<schema>" CASCADE`.
 
-## Explicit v1.0 Scope & Known Gaps
+## Current core scope and known gaps
 
-- **Localhost HTTP Transport**: The built-in server speaks plain HTTP (`ThreadingHTTPServer`) intended for localhost dogfooding or placement behind a TLS-terminating reverse proxy. TLS, rate limiting, and multi-tenant network isolation are outside v1.0 scope.
+- **Localhost HTTP Transport**: The built-in server speaks plain HTTP (`ThreadingHTTPServer`) intended for localhost dogfooding or placement behind a TLS-terminating reverse proxy. TLS, rate limiting, and multi-tenant network isolation are outside the current local server.
 - **Out-of-Band Actor Provisioning**: There is intentionally no HTTP endpoint to create, modify, or revoke actors/permissions; actor lifecycle management is store-level / CLI-seeded only.
 - **SQLite vs. PostgreSQL Concurrency & Snapshots**:
   - SQLite runs in `WAL` mode with `BEGIN IMMEDIATE` write serialization and `BEGIN` snapshot reads suitable for single-host dogfooding.
   - PostgreSQL write transactions run under `SET TRANSACTION ISOLATION LEVEL READ COMMITTED READ WRITE` and acquire a schema-scoped transaction advisory lock (`SELECT pg_advisory_xact_lock(<namespace>, hashtext(COALESCE(current_schema(), '')))`) before reading actors/idempotency/orders or allocating `BIGSERIAL` audit sequences (with `SELECT ... FOR UPDATE` defense-in-depth), guaranteeing commit-ordered audit cursors across work orders without leaking session lock state on pooled connections.
   - PostgreSQL read transactions (`get_work_order`, `list_work_orders`, `list_audit_events`, `authenticate`, `health_check`) run under `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY` for consistent MVCC snapshots across multi-query reads without acquiring or blocking on the write advisory lock.
-- **Live PostgreSQL Verification Status**: Local Windows verification runs the full SQLite store + localhost HTTP/CLI E2E suite plus always-on `PostgresStore` dialect/mock unit tests. **Live Linux / PostgreSQL 14+ execution with `SWARMARIUM_TEST_PG_DSN` is pending and required on Alpha Cloud** (not locally verified on Windows).
+- **Test coverage.** The merged verifier passed 78 tests on Windows with SQLite, PostgreSQL and SpacetimeDB enabled. See the [pilot record](docs/ROADMAP.md#1-three-machine-handoff-completed) for the separate Linux and MacBook checks.
