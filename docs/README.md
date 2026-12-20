@@ -5,7 +5,7 @@ The [North Star](swarmarium-north-star.txt) is universal coordination for indepe
 | Start here | What to look for |
 | --- | --- |
 | [Architecture decision](architecture-decision.md) | Hosting, identity, consent and the boundary between files, coordination and execution |
-| [Development roadmap](ROADMAP.md) | The completed Windows, Omarchy and MacBook pilot, next delivery test and workspace recovery milestone |
+| [Development roadmap](ROADMAP.md) | Two completed three-machine pilots and the next milestone for portable workspace recovery |
 | [v1.0 specification](swarmarium-v1.0.md) | Protocol invariants, fresh-agent test, operational targets and comparative benchmarks |
 | [Design influences](architecture-decision.md#design-influences-and-limits) | Theo's investigation, EdubaWare, ICM and Jake Van Clief's nine demonstrations |
 

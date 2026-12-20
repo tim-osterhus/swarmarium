@@ -86,7 +86,7 @@ Every worker needs both a project grant and its owner's consent. Provider creden
 
 ## Current implementation and reuse
 
-The Windows pilot uses SpacetimeDB behind a loopback Python gateway with disposable actor tokens and explicit pull. It demonstrated one owner's three-machine workflow. Production owner enrollment, cross-installation trust and the hosted services above remain planned work. PostgreSQL is the reference design for regional high availability. Qualify each backend against the same transaction, authorization, replay and recovery requirements.
+The Windows pilot uses SpacetimeDB behind a loopback Python gateway with disposable actor tokens and explicit pull. Two three-machine pilots demonstrated exact artifact verification, durable addressed review requests and completions, separate receipts, restart recovery and revocation. The [delivery pilot](ROADMAP.md#2-deliver-messages-and-completions-reliably) required an outbound MacBook command and separate evidence transfer. Production owner enrollment, cross-installation trust and the hosted services above remain planned work. PostgreSQL is the reference design for regional high availability. Qualify each backend against the same transaction, authorization, replay and recovery requirements.
 
 Swarmarium owns the versioned coordination contract. Use COORD-Harness as a transactional reference and Concord Cloud as an optional comparison for cross-owner workflows. An installation must work independently of either service. See the [evidence matrix](evidence-matrix.md).
 

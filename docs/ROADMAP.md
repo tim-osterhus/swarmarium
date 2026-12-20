@@ -34,19 +34,22 @@ The approved patch has SHA-256 `7fd005f09c5ae2291137caa0e4b7502096a7f9d9a85a4abc
 
 ## 2. Deliver messages and completions reliably
 
-**Next implementation.** Replay the pilot with the reviewer disconnected at submission. Eliminate the manual notification. Keep an explicit pull path and leave execution under the recipient's control.
+**Addressed review delivery passed on December 20, 2026.** [Implementation c4ffb1e](https://github.com/tim-osterhus/swarmarium/commit/c4ffb1e299a7f297695bd094c25e59795d753e2e) adds a durable inbox for SQLite, PostgreSQL and SpacetimeDB. Submission and routing share one transaction. The reviewer can observe and acknowledge a request without deciding it. An independent decision delivers the outcome to the original submitter. Pull is explicit. The cursor advances over new messages, so refresh older pages to see receipt changes.
 
-1. Commit the addressed review request with the submission in one transaction. Bind the project, work order, submitter, recipient, exact revision and digest. Allow a reference to retained instructions or intermediate evidence. A missing notification or a crash after commit must leave the request discoverable.
-2. Reconnect through an authorized inbox cursor. Deduplicate retries by sender and operation key, reject conflicting payloads, recheck current grants and mark superseded revisions visibly. Distinguish stored, routed, observed by a harness, acknowledged and completed. Acknowledging a message cannot approve a submission.
-3. Verify the artifact, record an independent review against the current revision and deliver the outcome durably to the submitter. Reconcile uncertain external actions before retry. Preserve explicit pull when a harness cannot wake. Reuse this delivery path for questions, blockers, peer answers and parent-child updates.
+| Work order | Omarchy worker | MacBook request | Omarchy completion |
+| --- | --- | --- | --- |
+| Inbox patch `wo-29982a0a586d174d6a2bbcd856b9d4d3` | worker-a | 6 | 8 |
+| Lease handoff `wo-5084b1a440489d593424e6b9f996e5ff` | worker-b | 7 | 9 |
 
-**First exit check.** Drop the submission response, restart the gateway, reconnect the reviewer and replay the same request. Expect one actionable request for that recipient and revision, a real acknowledgment, one review and one discoverable completion. Verify no disclosure after revocation and no approval against superseded evidence. Record manual notifications, file transfers, copied prompts and explanations still needed.
+Windows created both orders under one goal. The first worker's lease on the second order expired. Its stale write failed after takeover. Omarchy dropped a submit response after commit, then replayed both submissions after a Windows gateway restart. The snapshots matched byte for byte. The MacBook found both pending requests by cursor, verified and approved revision 1 of each, and received confirmation that both workers had acknowledged the decisions. Revocation hid the private messages and denied receipt and verdict replay. Restoring the grants restored the same inbox.
 
-**Milestone check.** Take the lead offline while two workers finish distinct tasks under one goal. A fresh lead must recover pending decisions and evidence without the original chat. Exercise expiry, reassignment and a rejected stale write. Keep automatic wake, a workspace schema and new provider integrations outside the first delivery change.
+The Windows suite passed all 87 tests, including an isolated engine and gateway restart. Omarchy passed 35 and skipped 52 requiring additional fixtures. The approved patch SHA-256 is `ca4daafd89229a2598a419a81505305e95d429627082432caea248a9ddbca3a5`. The pilot used one owner's disposable identities. It required manual MacBook startup and SSH artifact transfer. A fresh lead reconstructed decisions from a reader snapshot but could not recover the work products from that snapshot alone.
+
+Future delivery work includes peer questions, blockers, parent-child updates and demonstrated harness wake. Distinguish stored, routed, observed, acknowledged and completed states. Reconcile uncertain external actions before retry.
 
 ## 2.5. Portable workspace and context recovery
 
-**Goal.** Replace the remaining manual briefing and artifact transfer with a recoverable next step. Use the verifier pilot as a fixture. A newcomer should be able to locate the exact Git base, retained patch, review instructions and test evidence even on a machine with different checkout line endings.
+**Next implementation.** Replace the remaining manual briefing and artifact transfer with a recoverable next step. Use the verifier pilot as a fixture. A newcomer should be able to locate the exact Git base, retained patch, review instructions and test evidence even on a machine with different checkout line endings.
 
 - **Map existing files.** Test a normal repository, an ICM-style project and an explicitly shared subset of an Obsidian vault. Let owners point to a short project map, relevant skills and stage-specific procedures without moving files. Include decision rationale, validation steps, review stops and intermediate results.
 - **Resume from evidence.** Implement the [work checkpoint contract](swarmarium-v1.0.md#work-checkpoints). Save the last verified stage and next action before an interruption when possible. On a sudden stop, reconcile work since the last checkpoint. Test an authorized change of machine and model, a stale returning worker and a blocked fallback.
