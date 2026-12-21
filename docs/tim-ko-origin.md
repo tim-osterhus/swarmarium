@@ -1,5 +1,7 @@
 # Private operator origin on macOS
 
+Use this as the owner-only baseline. The [optional supervised reviewer procedure](tim-ko-supervised-review.md) covers the separate off-by-default extension, including upgrades from Stage 1. No reviewer is needed for owner-only operation.
+
 This is a separate deployment candidate. The reviewed local password application stays local. The hosted route reads one dedicated operator inventory, initially empty. Each item belongs to its one local account. There is no connection to a work-order database, participant directory, execution service or personal data source. No record from any other workspace is discovered, imported or shared. Removing and adding creates a new locator. Only a local operator can do either.
 
 ## Identity and routing gates for Manager

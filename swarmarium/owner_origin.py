@@ -119,7 +119,8 @@ def api(req, db, account, deadline, review):
             and data["version"] > 0
             and isinstance(data["action"], str)
             and isinstance(data["text"], str)
-            and data["text"].strip()
+            # A BOM counts as whitespace to the browser's trim() as well.
+            and data["text"].replace("\ufeff", "").strip()
             and len(data["text"]) <= 500
         ):
             return reply(400, "invalid")
