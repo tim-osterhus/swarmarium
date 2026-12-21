@@ -1,5 +1,6 @@
 """End-to-end governance with actual grants, session expiry, leases and receipts."""
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import threading
 import time
@@ -252,3 +253,65 @@ def test_one_operation_per_stage_across_expired_claim(pilot):
         })
     p.submit("first", 3, 2)
     assert p.status("first")["state"] == "deferred"
+
+
+@pytest.mark.parametrize("same_order", [True, False], ids=["one-lease", "last-shared-unit"])
+def test_governed_claim_and_reservation_race(pilot, same_order):
+    p = pilot
+    _, p.tokens["sibling"], _ = pair(p.store, p.store.create_invitation(
+        agent_id="sibling", member_id="first", device_id="device-sibling",
+        permissions=["work:read", "work:claim", "work:submit"],
+    ))
+    p.online("sibling")
+    agents = ["first", "sibling"]
+    offer = budgets.contribution(profile(p.clock(), agents=agents, unit="requests", share=1), p.clock())
+    budgets.device_action(p.store, p.devices["first"], "offer", offer | {"installation_id": p.installation})
+    routes = [route(name, "primary") for name in agents]
+    orders = {}
+    for name, preferred in zip(agents, routes):
+        if not same_order or not orders:
+            p.order(workers=routes if same_order else [preferred])
+        orders[name] = p.oid
+
+    gate = threading.Barrier(2, timeout=10)
+
+    def compete(name):
+        token, order = p.tokens[name], orders[name]
+        with SqliteStore(p.store.path, clock_fn=p.clock) as db:
+            gate.wait()
+            try:
+                db.claim_work_order(token, order, expected_version=1)
+            except ConflictError as exc:
+                assert same_order and exc.code in {"ROUTE_UNAVAILABLE", "VERSION_CONFLICT"}
+                return "claim refused"
+            plan = db.get_work_order(token, order)["resource_status"]
+            request = plan["request"] | {"operation_id": "race-" + name}
+            if not same_order:
+                # Both live holders have seen the same last available unit.
+                gate.wait()
+            try:
+                grant = budgets.reserve(db, token, request)
+            except ConflictError as exc:
+                assert not same_order and exc.code == "ROUTE_UNAVAILABLE"
+                assert db.get_work_order(token, order)["resource_status"]["reason"] == "CONTRIBUTION_EXHAUSTED"
+                return "reservation refused"
+            assert grant["actor_id"] == name and not grant["replayed"]
+            assert budgets.reserve(db, token, request)["replayed"]
+            return "admitted"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = dict(zip(agents, pool.map(compete, agents)))
+    assert sorted(results.values()) == ["admitted", "claim refused" if same_order else "reservation refused"]
+    winner = next(name for name in agents if results[name] == "admitted")
+    for order in set(orders.values()):
+        wo = p.store.get_work_order(p.tokens["first"], order)["work_order"]
+        assert (wo["version"], wo["fence_token"]) == (2, 1)
+        assert orders[wo["active_holder_id"]] == order
+    assert budgets.configure(p.store, "requests", 20)["reserved"] == 1
+    budgets.device_action(p.store, p.devices["first"], "settle", {
+        "installation_id": p.installation, "operation_id": "race-" + winner, "actual": 1,
+    })
+    status = budgets.device_action(p.store, p.devices["first"], "status", {
+        "installation_id": p.installation, "pool": offer["pool"], "reset_at_ms": offer["reset_at_ms"],
+    })
+    assert status == {"active": True, "used": 1, "reserved": 0, "remaining": 0}
