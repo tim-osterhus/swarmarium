@@ -40,9 +40,9 @@ The hook uses a pseudonym derived from the URL, actor and local session identifi
 | Delivery | Evidence required | Current qualification |
 | --- | --- | --- |
 | Pull | Read pending work after disconnect, verify the pin, acknowledge explicitly | Passed with installed clients and three native Codex App Server processes |
-| Next turn | A trusted native hook adds the fixed hint to the next owner-started turn | Installed hook passed with supplied events. Native untrusted hooks were skipped. [Trusted invocation remains open](native-codex.md) |
-| Active steering | An active session consumes a mid-turn message with observable evidence | Unqualified. No steering signal is sent |
-| Idle wake | A stopped or idle harness resumes on an authorized event and reconciles delivery | Unqualified. No process is launched |
+| Next turn | A trusted native hook adds the fixed hint to the next owner-started turn | [Trusted native dispatch passed](native-codex.md) with Codex CLI 0.177.3 and loopback model input. No receipt or real model action inferred |
+| Active steering | An active session consumes a mid-turn message with observable evidence | Test driver delivered a hint within one active turn. No automatic steering by Swarmarium |
+| Idle wake | A stopped or idle harness resumes on an authorized event and reconciles delivery | An explicit driver started an idle turn and resumed a stopped thread. Automatic wake remains unqualified |
 
 ## Gateway and dashboard contract
 
@@ -59,13 +59,15 @@ Run `python -m swarmarium connect` from a trusted local client. The probe uses a
 
 Authenticated `GET /v1/sessions` returns `{"sessions": [...]}`. Display the returned `updated_at_ms` and `expires_at_ms` as server timestamps. Treat all labels as untrusted plain text. Empty results mean no current advertisements. A legacy gateway may reject the directory operation even when connected. Clear cached project data on access denial. Never copy a worker token into a public site or diagnostic report.
 
+The local Web connection view exercised all six states through a server-side probe. In Chromium the identity disappeared on expiry, revocation and outage, and keyboard focus stayed on the check button. The browser contacted only the local application. This covers connection status. A session directory view still needs its own browser check.
+
 The owner adapter posts `session_id` and `capabilities` to `/v1/sessions` and posts only `session_id` to `/v1/sessions/withdraw`. IDs use 1–64 ASCII letters, digits, underscores or hyphens. MCP exposes `list_sessions` for discovery. It cannot edit the profile through a session tool.
 
 ## Single-operator isolation rehearsal
 
 One operator may use two separate OS logins or devices, each with a private Codex home, its own local login if needed, a distinct Swarmarium member, device key and scoped worker. A second provider account is optional. Use a public-safe fixture and a restricted route. Leave one invitation unused, revoke it and verify refusal of a late pairing. Pair a fresh grant, deny a claim by the reviewer, reconnect after observation and revoke one device while the other still collects its completion. Keep provider credentials and any usage observations local to each account. Do not force an allowance interruption.
 
-This demonstrates isolation and revocation under one operator. Independent consent, custody and the ability to refuse work require a second operator. The [native test](native-codex.md) covers grant separation on one Windows host. Separate provider logins and per-account allowance accounting need their own evidence.
+This demonstrates isolation and revocation under one operator. Independent consent, custody and the ability to refuse work require a second operator. The [native test](native-codex.md) covers grant separation on one Windows host. In a separate control, a Windows verifier was denied creation and lost access before the Omarchy Codex MCP worker acknowledged its completion. When comparing two provider logins, check only the active account locally and report a match or mismatch. A matching account is a test precondition. The project authenticates the enrolled device and worker. Separate billing, limits and actual model usage need their own evidence.
 
 ## Three-machine acceptance
 

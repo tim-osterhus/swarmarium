@@ -110,4 +110,6 @@ For a planned cold backup, stop the gateway and all local admin operations. Keep
 
 For an upgrade, retain the old environment, test the replacement on isolated data first and start the new version against the single current home. Verify health, the expected identity, the order history and pending reviews. If rollback requires replacing data, stop the writer first. Only restore a known-current copy under the same owner's controls. Reconcile all later grants, revocations, submissions and uncertain effects before enabling any access. An older copy can reactivate a revoked grant. Keep it offline when continuity cannot be established.
 
+A Windows drill upgraded an enrolled SQLite project between two pinned development wheels. The replacement recovered an observed review that was still awaiting acknowledgment. A second cold start from a current backup preserved both decisions, receipts, replay results and revocations. Both wheels carried the same package version. Keep their digests with the backup.
+
 These are manual operator steps. Automated disaster recovery, rehoming, paired access across distinct installations, independently verified ownership and unattended harness wake remain separate acceptance work.
