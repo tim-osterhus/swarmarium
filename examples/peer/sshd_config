@@ -1,0 +1,21 @@
+# For an isolated, dedicated peer listener only. Specify separate host and
+# authorized keys, port, loopback gateway route and bind address at provisioning.
+KexAlgorithms mlkem768x25519-sha256
+AllowUsers swarm-peer
+AuthenticationMethods publickey
+PubkeyAuthentication yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitRootLogin no
+MaxSessions 0
+PermitTTY no
+PermitUserRC no
+PermitUserEnvironment no
+AllowAgentForwarding no
+X11Forwarding no
+PermitTunnel no
+AllowTcpForwarding local
+AllowStreamLocalForwarding no
+GatewayPorts no
+PermitListen none
+PermitOpen 127.0.0.1:8100

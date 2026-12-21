@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from swarmarium import budgets
+from swarmarium import budgets, peer_secrets
 from swarmarium.client import SwarmariumAPIError, SwarmariumClient
 from swarmarium.enrollment_cli import open_new_private_file
 from swarmarium.http_api import create_server
@@ -270,6 +270,10 @@ def test_cli_and_http_only_share_the_contribution(tmp_path, monkeypatch):
     def cli(*args):
         return run_cli_json(list(map(str, args)), env=env)[1]
 
+    keys = tmp_path / "keys"
+    cli("peer-keys", "--out", keys)
+    env.update(SWARMARIUM_DEVICE_WRAP_FILE=str(keys / "device.wrap"),
+               SWARMARIUM_WORKER_WRAP_FILE=str(keys / "worker.wrap"))
     cli("init", "--home", home, "--owner", "lead", "--project", "demo")
     cli("invite", "--home", home, "--member", "alice", "--device", "device-a", "--agent", "a",
         "--permission", "work:read", "--permission", "work:create", "--permission", "work:claim", "--out", invitation)
@@ -292,8 +296,10 @@ def test_cli_and_http_only_share_the_contribution(tmp_path, monkeypatch):
         try:
             device = ("--url", server.base_url, "--identity", identity)
             info = cli("pair", *device, "--invitation", invitation)
+            cli("approve-device", "--home", home, "--device", "device-a", "--fingerprint", info["fingerprint"])
             worker_path = identity / "worker.token"
-            worker = worker_path.read_text(encoding="ascii").strip()
+            monkeypatch.setenv("SWARMARIUM_WORKER_WRAP_FILE", env["SWARMARIUM_WORKER_WRAP_FILE"])
+            worker = peer_secrets.unseal("worker", worker_path.read_text(encoding="ascii").strip(), server.base_url)
             env["SWARMARIUM_TOKEN_FILE"] = str(worker_path)
             env["SWARMARIUM_URL"] = server.base_url
             client = SwarmariumClient(server.base_url, worker)

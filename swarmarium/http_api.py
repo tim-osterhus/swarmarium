@@ -511,11 +511,15 @@ class SwarmariumRequestHandler(BaseHTTPRequestHandler):
             pairing = segments[-1] == "pair"
             fields = {"installation_id", "agent_token"}
             if pairing:
+                if body.pop("approval", None) != "owner-v1":
+                    raise _FramingError(400, "BAD_REQUEST", "Owner approval protocol required")
                 fields.add("device_key")
-            if set(body) != fields or not all(isinstance(v, str) and v for v in body.values()):
+            if not pairing and type(body.get("agent_ttl")) is int:
+                fields.add("agent_ttl")
+            if set(body) != fields or not all(isinstance(body[k], str) and body[k] for k in fields - {"agent_ttl"}):
                 raise _FramingError(400, "BAD_REQUEST", "Invalid enrollment fields")
             if pairing:
-                return 201, store.pair_device(credential, **body)
+                return 202, store.pair_device(credential, **body)
             return 200, store.renew_agent(credential, **body)
 
         if len(segments) == 3 and segments[:2] == ["v1", "budgets"]:

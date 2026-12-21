@@ -2,7 +2,7 @@
 
 The owner setup targets one owner-operated SQLite project on a workstation or server. The owner is the operating system account that controls the authority directory. The owner chooses member, device and agent IDs. These are local labels, with one agent per paired device in this version. A device credential can rotate its own worker credential. It cannot change project permissions. In projects with [contributor budgets](budgets.md) enabled, the device key also controls its own contribution and settlement.
 
-Existing SQLite projects, PostgreSQL and SpacetimeDB retain their previous provisioning. Keep the disposable seeded walkthrough separate. Never use a test actor for real work.
+Unmanaged SQLite projects, PostgreSQL and SpacetimeDB retain their previous provisioning. Keep the disposable seeded walkthrough separate. Never use a test actor for real work.
 
 ## Install
 
@@ -53,35 +53,13 @@ python -m swarmarium invite --home authority --member bob --device laptop-1 --ag
 
 Give the worker only the required operations. For a creator, grant `work:read` and `work:create`. For an independent reviewer, grant `work:read` and `work:review` on a separate pairing. The current grant applies to the project. Use a separate project for data that ordinary project readers must never see. Private checkpoints still require their own audience and active permissions.
 
-Transfer the invitation privately to the intended participant. It is a single-use bearer secret, valid for 600 seconds by default. Change the duration with `--invite-ttl` and the default 3600-second worker lifetime with `--agent-ttl`. Both accept 1 to 86400 seconds. Use a new invitation file path for each grant. On Unix use current-user ownership and mode 600. On Windows use a private directory and a file ACL allowing only the current user. Never put credentials in command arguments, Git or chat.
+Transfer the invitation privately. New invitations default to 1,200 seconds and accept 1 through 86,400 seconds with `--invite-ttl`. New worker grants default to 86,400 seconds and accept 1 through 1,209,600 seconds with `--agent-ttl`. Both ranges are inclusive. Approval must precede invitation expiry. Worker time starts at approval. Existing grants retain their stored terms.
 
 ## Pair and connect from another machine
 
-Start an SSH forward on the participating device to an installation the owner authorized. Substitute the actual SSH destination. The client port belongs to the receiving device and can differ from the server port.
+Follow the [participant installation, protected key storage, restricted route and device verification procedure](peer-onboarding.md). For a same-machine fixture, use the local gateway URL and skip the tunnel. Pairing now creates a pending request. Run `pending-devices` on the owner host, confirm the complete fingerprint independently, then use `approve-device` or `decline-device`. Remove the spent invitation privately. Work access is unavailable before approval.
 
-```sh
-ssh -NT -o ExitOnForwardFailure=yes -L 127.0.0.1:18100:127.0.0.1:8100 alice@owner-host
-```
-
-Keep that connection open. For same-machine pairing, use the authority's loopback port directly. The HTTP client rejects authenticated plaintext requests to non-loopback hosts and does not follow redirects. Use an owner-approved endpoint. TLS termination for a remote HTTPS endpoint belongs to the operator.
-
-```sh
-python -m swarmarium pair --url http://127.0.0.1:18100 --invitation invitation.json --identity laptop
-```
-
-The device creates its own random device and worker credentials. Pairing binds the member, device, agent and permissions to this installation. The authority retains credential hashes. The device keeps `device.token`, `worker.token` and public metadata in `identity.json`. Remove the spent invitation from both machines after success. If a pairing reply was lost, keep the device directory and try renewal first. If the authority never accepted the invitation, use a new directory for a still-valid invitation or request a replacement.
-
-Pass only the worker credential to the harness. A file path alone cannot isolate two processes running under the same operating system account. For an untrusted worker, use a separate account or sandbox with a read-only copy or mount of the worker credential only. Keep the device key and installation home inaccessible. Never provide both token environment variables.
-
-```sh
-export SWARMARIUM_URL=http://127.0.0.1:18100
-export SWARMARIUM_TOKEN_FILE="$PWD/laptop/worker.token"
-python -m swarmarium me
-python -m swarmarium pickup --wait-seconds 10
-python -m swarmarium pull --available
-```
-
-In PowerShell use `$env:SWARMARIUM_URL = 'http://127.0.0.1:18100'` and `$env:SWARMARIUM_TOKEN_FILE = (Resolve-Path -LiteralPath 'laptop/worker.token').Path`. The same environment works with `python -m swarmarium.mcp_server`.
+Worker processes get only the protected worker file and their separate private wrapping key. Keep the device wrapping key, device file and authority directory outside that account or sandbox. An environment variable alone does not enforce separation. An isolated participant uses a separate project for all data shared with its readers.
 
 See the [session and harness guide](harnesses.md) for the authenticated connection check, capability directory, Codex hook configuration and independent-owner test.
 
@@ -93,9 +71,9 @@ On startup and after reconnect, `pickup` returns the first batch of unacknowledg
 python -m swarmarium renew --url http://127.0.0.1:18100 --identity laptop
 ```
 
-Renewal is an explicit device-owner action, including after worker expiry. A successful rotation invalidates the old token. Refresh any isolated worker copy and restart long-lived MCP clients. An expired worker cannot act or receive new assignments requiring a current grant. The device remains authorized to renew until revoked.
+Renewal uses the paired URL, the device wrapping key for reading and the worker wrapping key for writing. It is an explicit device-owner action, including after worker expiry. Omit the duration to use the stored grant. A positive integer `--agent-ttl` up to the owner grant overrides this rotation only. A successful rotation invalidates the old token. Refresh any isolated worker copy and restart long-lived MCP clients. An expired worker cannot act or receive new assignments requiring a current grant. The device remains authorized to renew until revoked.
 
-On the authority, choose the relevant scope. Either operation can also cancel an unredeemed invitation.
+On the authority, choose the relevant scope. Either operation can also cancel an unredeemed invitation or pending request.
 
 ```sh
 python -m swarmarium revoke --home authority --agent build-1

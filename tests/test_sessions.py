@@ -36,10 +36,11 @@ def enroll(store, agent_id, **limits):
         permissions=["work:read"], **limits,
     )
     device_key, token = token_urlsafe(32), token_urlsafe(32)
-    store.pair_device(
+    pending = store.pair_device(
         invitation["invitation"], installation_id=invitation["installation_id"],
         device_key=device_key, agent_token=token,
     )
+    store.decide_device(invitation["device_id"], pending["fingerprint"], approve=True)
     return device_key, token
 
 

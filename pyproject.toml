@@ -11,6 +11,7 @@ requires-python = ">=3.11"
 dependencies = []
 
 [project.optional-dependencies]
+peer = ["cryptography>=44"]
 mcp = ["mcp>=1.30,<2"]
 activation = ["websockets>=11,<15"]
 postgres = [
@@ -18,6 +19,7 @@ postgres = [
 ]
 dev = [
     "pytest>=8.0",
+    "cryptography>=44",
 ]
 
 [project.scripts]

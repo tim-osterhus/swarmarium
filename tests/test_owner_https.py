@@ -85,11 +85,17 @@ def identity(authority, home, tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("SWARMARIUM_CA_FILE", certificate)
     monkeypatch.delenv("SWARMARIUM_TOKEN", raising=False)
     with TemporaryDirectory(dir=tmp_path) as directory:
+        keys = Path(directory) / "keys"
+        assert cli.main(["peer-keys", "--out", str(keys)]) == 0
+        for role in ("device", "worker"):
+            monkeypatch.setenv(f"SWARMARIUM_{role.upper()}_WRAP_FILE", str(keys / f"{role}.wrap"))
         invitation = Path(directory) / "invitation.json"
         path = Path(directory) / "identity"
         assert cli.main(["invite", "--home", str(home), "--member", "member", "--device", "device",
                          "--agent", "agent", "--permission", "work:read", "--out", str(invitation)]) == 0
         assert cli.main(["pair", "--url", url, "--invitation", str(invitation), "--identity", str(path)]) == 0
+        digest = json.loads((path / "identity.json").read_bytes())["fingerprint"]
+        assert cli.main(["approve-device", "--home", str(home), "--device", "device", "--fingerprint", digest]) == 0
         monkeypatch.setenv("SWARMARIUM_TOKEN_FILE", str(path / "worker.token"))
         invite_secret = json.loads(invitation.read_text(encoding="ascii"))["invitation"]
         device_key = (path / "device.token").read_text(encoding="ascii").strip()
@@ -103,7 +109,8 @@ def identity(authority, home, tmp_path, monkeypatch, capsys):
 
 def test_verified_https_enrollment_and_renewal(authority, identity):
     url, port, _ = authority
-    old_token = (identity / "worker.token").read_text(encoding="ascii").strip()
+    from swarmarium.client import token_from_env
+    old_token = token_from_env(url)
     with socket.create_connection(("127.0.0.1", port), timeout=2):
         # A healthy request succeeds while the other connection is awaiting its handshake.
         SwarmariumClient(url, timeout=2).health()
@@ -134,6 +141,7 @@ def test_mcp_uses_verified_https(authority, identity):
     params = StdioServerParameters(
         command=sys.executable, args=["-m", "swarmarium.mcp_server"], cwd=REPO_ROOT,
         env={"SWARMARIUM_URL": url, "SWARMARIUM_CA_FILE": certificate,
+             "SWARMARIUM_WORKER_WRAP_FILE": str(identity.parent / "keys" / "worker.wrap"),
              "SWARMARIUM_TOKEN_FILE": str(identity / "worker.token")},
     )
 

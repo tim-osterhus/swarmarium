@@ -43,6 +43,8 @@ def pair(store, invitation):
         device_key=device_key, agent_token=worker_token,
     )
     assert_private(json.dumps(metadata), invitation["invitation"], device_key, worker_token)
+    assert metadata["status"] == "pending"
+    metadata = store.decide_device(invitation["device_id"], metadata["fingerprint"], approve=True)
     return device_key, worker_token, metadata
 
 
@@ -83,6 +85,9 @@ def test_invitation_has_one_winner_across_connections(project):
     device_key, worker_token = credentials[winner]
     metadata = outcomes[winner]
     assert_private(json.dumps(metadata), invitation["invitation"], device_key, worker_token)
+    with pytest.raises(AuthenticationError):
+        store.list_work_orders(worker_token)
+    metadata = store.decide_device("device-agent", metadata["fingerprint"], approve=True)
     assert metadata == {
         "installation_id": installation, "project_id": "project", "member_id": "member",
         "device_id": "device-agent", "agent_id": "agent", "permissions": ["work:read"],
@@ -234,6 +239,10 @@ def test_cli_enrollment_files_and_worker_token_flow(tmp_path, capfd):
             pytest.fail(f"Unexpected exit code {proc.returncode} from {args[0]}", pytrace=False)
         return proc.stdout
 
+    vault = tmp_path / "keys"
+    cli("peer-keys", "--out", str(vault))
+    env.update(SWARMARIUM_DEVICE_WRAP_FILE=str(vault / "device.wrap"),
+               SWARMARIUM_WORKER_WRAP_FILE=str(vault / "worker.wrap"))
     cli("init", "--home", str(home), "--owner", "owner", "--project", "project")
     cli("invite", "--home", str(home), "--member", "member", "--device", "device",
         "--agent", "agent", "--permission", "work:read", "--out", str(invite_path))
@@ -245,7 +254,12 @@ def test_cli_enrollment_files_and_worker_token_flow(tmp_path, capfd):
         try:
             url = server.base_url
             pair_args = ("--url", url, "--invitation", str(invite_path))
-            cli("pair", *pair_args, "--identity", str(identity))
+            request = json.loads(cli("pair", *pair_args, "--identity", str(identity)))
+            assert request["status"] == "pending"
+            pending = json.loads(cli("pending-devices", "--home", str(home)))["devices"]
+            assert pending[0]["fingerprint"] == request["fingerprint"]
+            cli("approve-device", "--home", str(home), "--device", "device",
+                "--fingerprint", request["fingerprint"])
             worker_path = identity / "worker.token"
             worker = worker_path.read_text(encoding="utf-8").strip()
             device = (identity / "device.token").read_text(encoding="utf-8").strip()
@@ -255,7 +269,9 @@ def test_cli_enrollment_files_and_worker_token_flow(tmp_path, capfd):
 
             env["SWARMARIUM_TOKEN_FILE"] = str(worker_path)
             assert json.loads(cli("me", "--url", url))["actor_id"] == "agent"
-            cli("renew", "--url", url, "--identity", str(identity))
+            cli("renew", "--url", url, "--identity", str(identity), "--agent-ttl", "101")
+            events = json.loads(cli("enrollment-history", "--home", str(home)))["events"]
+            assert events[-1]["agent_ttl"] == 101
             rotated = worker_path.read_text(encoding="utf-8").strip()
             assert json.loads(cli("me", "--url", url))["actor_id"] == "agent"
             cli("revoke", "--home", str(home), "--device", "device")

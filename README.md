@@ -22,7 +22,7 @@ This README covers the current work-order core. The [product v1.0 specification]
 
 ## Private owner setup
 
-For a new project, follow the [owner installation and device pairing guide](docs/owner-setup.md). The setup creates one SQLite project per private directory. It supports single-use invitations, worker expiry, rotation, device revocation and inbox pickup after reconnect. The CLI and MCP accept a worker credential file. Keep owner files and device keys outside the worker's environment.
+For a new project, follow the [owner installation and device pairing guide](docs/owner-setup.md). The setup creates one SQLite project per private directory. New invitations last 20 minutes by default. A device request stays pending until the local owner verifies and approves the exact fingerprint. Worker credentials default to 24 hours. See [restricted peer onboarding](docs/peer-onboarding.md) for protected files, explicit renewal limits and the hybrid SSH profile. The CLI and MCP accept a worker credential file. Keep owner files and device keys outside the worker's environment.
 
 [Contributor budgets](docs/budgets.md) are an opt-in Step 4 feature for owner-managed SQLite. Reserve contributed units under a live lease or a named review assignment. Governed orders support ordered fallback, a local file check with recoverable receipts, checkpoint continuation and mandatory review deferral. The ledger does not dispatch model calls.
 
@@ -248,7 +248,7 @@ Each PostgreSQL test creates an isolated disposable schema (`swarmarium_test_<uu
 ## Current core scope and known gaps
 
 - **Transport.** A managed SQLite project defaults to HTTP on loopback. It can use an owner-provided TLS certificate and key on loopback or a private IPv4 interface. Clients sending credentials require loopback or verified HTTPS. Public ingress, rate limiting and multi-tenant isolation remain outside this pilot.
-- **Owner administration.** Only the local installation owner can authorize new pairings and revoke grants. The managed SQLite gateway accepts invitation redemption and device renewal. Existing unmanaged SQLite, PostgreSQL and SpacetimeDB installations retain their original actor provisioning.
+- **Owner administration.** Only the local installation owner can authorize new pairings and revoke grants. The managed SQLite gateway accepts pending requests and approved device renewals. The approval and decline commands run only on the owner host. Existing unmanaged SQLite, PostgreSQL and SpacetimeDB installations retain their original actor provisioning.
 - **SQLite vs. PostgreSQL Concurrency & Snapshots**:
   - SQLite runs in `WAL` mode with `BEGIN IMMEDIATE` write serialization and `BEGIN` snapshot reads suitable for single-host dogfooding.
   - PostgreSQL write transactions run under `SET TRANSACTION ISOLATION LEVEL READ COMMITTED READ WRITE` and acquire a schema-scoped transaction advisory lock (`SELECT pg_advisory_xact_lock(<namespace>, hashtext(COALESCE(current_schema(), '')))`) before reading actors/idempotency/orders or allocating `BIGSERIAL` audit sequences (with `SELECT ... FOR UPDATE` defense-in-depth), guaranteeing commit-ordered audit cursors across work orders without leaking session lock state on pooled connections.

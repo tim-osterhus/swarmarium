@@ -131,9 +131,10 @@ def test_pending_pickup_rejects_rotated_and_revoked_enrollment_credentials(autho
             permissions=["work:read", *permissions],
         )
         device_key, token = token_urlsafe(32), token_urlsafe(32)
-        store.pair_device(
+        pending = store.pair_device(
             invite["invitation"], installation_id=installation_id, device_key=device_key, agent_token=token,
         )
+        store.decide_device(invite["device_id"], pending["fingerprint"], approve=True)
         return device_key, SwarmariumClient(url, token)
 
     _, creator = enroll("creator", "work:create")

@@ -16,7 +16,7 @@ import sys
 import time
 from typing import Any, NoReturn, Sequence
 
-from swarmarium import activation_view, budgets
+from swarmarium import activation_view, budgets, enrollment, peer_secrets
 from swarmarium.capabilities import load_profile
 from swarmarium.client import SwarmariumAPIError, SwarmariumClient, token_from_env
 from swarmarium.enrollment_cli import (
@@ -153,7 +153,7 @@ def _resolve_client(args: argparse.Namespace) -> SwarmariumClient:
         token: str | None = str(cli_token)
     else:
         try:
-            token = token_from_env()
+            token = token_from_env(url)
         except ValueError as exc:
             raise _CLIUsageError("CLI_USAGE_ERROR", str(exc)) from None
 
@@ -227,6 +227,15 @@ def build_parser() -> _JsonArgumentParser:
     p_init.add_argument("--owner", required=True, help="Local owner ID.")
     p_init.add_argument("--project", required=True, help="Local project ID.")
 
+    p_keys = subparsers.add_parser("peer-keys", help="Create separate private local wrapping keys.")
+    p_keys.add_argument("--out", type=Path, required=True)
+    for action in ("pending-devices", "enrollment-history", "approve-device", "decline-device"):
+        decision = subparsers.add_parser(action, help="Local owner enrollment administration.")
+        decision.add_argument("--home", type=Path, required=True)
+        if action in ("approve-device", "decline-device"):
+            decision.add_argument("--device", required=True)
+            decision.add_argument("--fingerprint", required=True, help="Full digest confirmed with the device owner.")
+
     p_invite = subparsers.add_parser("invite", help="Write a one-use device invitation to a new private file.")
     p_invite.add_argument("--home", type=Path, required=True)
     p_invite.add_argument("--member", required=True)
@@ -234,8 +243,8 @@ def build_parser() -> _JsonArgumentParser:
     p_invite.add_argument("--agent", required=True)
     p_invite.add_argument("--permission", action="append", required=True)
     p_invite.add_argument("--out", type=Path, required=True)
-    p_invite.add_argument("--invite-ttl", type=int, default=600)
-    p_invite.add_argument("--agent-ttl", type=int, default=3600)
+    p_invite.add_argument("--invite-ttl", type=int, default=enrollment.INVITE_TTL)
+    p_invite.add_argument("--agent-ttl", type=int, default=enrollment.AGENT_TTL)
 
     p_revoke = subparsers.add_parser("revoke", help="Revoke device or agent access locally.")
     p_revoke.add_argument("--home", type=Path, required=True)
@@ -260,6 +269,7 @@ def build_parser() -> _JsonArgumentParser:
 
     p_renew = subparsers.add_parser("renew", help="Rotate a worker credential with the paired device key.")
     p_renew.add_argument("--url", required=True)
+    p_renew.add_argument("--agent-ttl", type=int, help="Seconds for this rotation, up to the owner grant.")
     p_renew.add_argument("--identity", type=Path, required=True)
 
     cap = subparsers.add_parser("budget-set", help="Set the private project's cumulative admission cap.")
@@ -626,6 +636,12 @@ def _cmd_owner(args: argparse.Namespace) -> int:
     try:
         if args.command == "init":
             result = store.initialize_project(args.owner, args.project)
+        elif args.command == "pending-devices":
+            result = {"devices": store.pending_devices()}
+        elif args.command == "enrollment-history":
+            result = {"events": store.enrollment_history()}
+        elif args.command in ("approve-device", "decline-device"):
+            result = store.decide_device(args.device, args.fingerprint, approve=args.command == "approve-device")
         elif args.command == "budget-set":
             result = budgets.configure(store, args.unit, args.limit)
         elif args.command == "revoke":
@@ -722,41 +738,58 @@ def _cmd_enroll(args: argparse.Namespace) -> int:
         if not isinstance(invitation, str) or not _CREDENTIAL_PATTERN.fullmatch(invitation):
             raise EnrollmentFileError("Invalid invitation credential file")
         device_key = secrets.token_urlsafe(32)
+        try:
+            fingerprint = enrollment.fingerprint(data, device_key, agent_token)
+        except (KeyError, TypeError, ValueError):
+            raise EnrollmentFileError("Invalid invitation fields") from None
+        # Keep the independently computed confirmation and sealed keys even if
+        # the authority consumes the invite but the reply is lost.
+        local = {"installation_id": installation_id, "authority": client.base_url, "fingerprint": fingerprint}
+        sealed_device = peer_secrets.seal("device", device_key, client.base_url)
+        sealed_worker = peer_secrets.seal("worker", agent_token, client.base_url)
         make_private_directory(args.identity)
-        with open_new_private_file(device_path) as stream:
-            write_durable(stream, (device_key + "\n").encode("ascii"))
-        # Retain the device key and installation ID if pairing succeeds at the
-        # authority but the client loses its response. A later renew can recover.
-        with open_new_private_file(identity_path) as stream:
-            write_durable(stream, json_bytes({"installation_id": installation_id}))
+        for path, payload in ((device_path, sealed_device), (worker_path, sealed_worker),
+                              (identity_path, json_bytes(local))):
+            with open_new_private_file(path) as stream:
+                write_durable(stream, payload)
         try:
             result = client.pair_device(
                 invitation, installation_id=installation_id, device_key=device_key, agent_token=agent_token,
             )
         except SwarmariumAPIError as exc:
             raise SwarmariumAPIError(exc.status_code, "PAIR_FAILED", "Authority pairing failed") from None
+        if result.get("fingerprint") != fingerprint or result.get("status") != "pending":
+            raise EnrollmentFileError("Pending enrollment was not confirmed. Contact the project owner")
         result = _identity_metadata(result, installation_id, invitation, device_key, agent_token)
-        with open_new_private_file(worker_path) as stream:
-            write_durable(stream, (agent_token + "\n").encode("ascii"))
+        if any(result[k] != data[k] for k in result):
+            raise EnrollmentFileError("Enrollment does not match the invitation")
+        result.update(local, status="pending", agent_ttl=data["agent_ttl"])
         replace_private_file(identity_path, json_bytes(result))
     else:
         require_private(args.identity, directory=True)
         with locked_device_key(device_path) as stream:
-            installation_id = _installation_id(read_private_json(identity_path))
+            identity = read_private_json(identity_path)
+            installation_id = _installation_id(identity)
+            if identity.get("authority", client.base_url) != client.base_url:
+                raise EnrollmentFileError("Enrollment authority URL changed")
             try:
-                device_key = stream.read(46).decode("ascii").rstrip("\r\n")
+                wrapped = stream.read(2048).decode("ascii").rstrip("\r\n")
+                device_key = peer_secrets.unseal("device", wrapped, client.base_url)
             except (OSError, UnicodeError):
                 raise EnrollmentFileError("Could not read device credential file") from None
             if not _CREDENTIAL_PATTERN.fullmatch(device_key):
                 raise EnrollmentFileError("Invalid device credential file")
             if args.command.startswith("budget-"):
                 return _device_budget(args, client, device_key, installation_id)
+            sealed_worker = peer_secrets.seal("worker", agent_token, client.base_url)
             try:
-                result = client.renew_agent(device_key, installation_id=installation_id, agent_token=agent_token)
+                result = client.renew_agent(device_key, installation_id=installation_id,
+                                            agent_token=agent_token, agent_ttl=args.agent_ttl)
             except SwarmariumAPIError as exc:
                 raise SwarmariumAPIError(exc.status_code, "RENEW_FAILED", "Authority renewal failed") from None
             result = _identity_metadata(result, installation_id, device_key, agent_token)
-            replace_private_file(worker_path, (agent_token + "\n").encode("ascii"))
+            result["authority"] = client.base_url
+            replace_private_file(worker_path, sealed_worker)
             replace_private_file(identity_path, json_bytes(result))
     _emit_stdout_json(result)
     return 0
@@ -885,7 +918,12 @@ def _run_command(args: argparse.Namespace) -> int:
         return _cmd_seed_test_actors(args)
     if cmd == "serve":
         return _cmd_serve(args)
-    if cmd in ("init", "invite", "revoke", "priority", "budget-set"):
+    if cmd == "peer-keys":
+        peer_secrets.create_keys(args.out)
+        _emit_stdout_json({"created": True})
+        return 0
+    if cmd in ("init", "invite", "revoke", "priority", "budget-set",
+               "pending-devices", "enrollment-history", "approve-device", "decline-device"):
         return _cmd_owner(args)
     if cmd in ("pair", "renew", "budget-offer", "budget-status", "budget-withdraw", "budget-settle"):
         return _cmd_enroll(args)

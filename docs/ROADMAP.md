@@ -175,6 +175,12 @@ Record context loaded and reloaded, coordination time, waits, duplicated work, r
 
 **Exit check.** Publish paired results, uncertainty and losses by workload. The v1 target is a 15% improvement on at least two qualifying workload classes with no quality regression. Treat one pilot as workflow evidence. Route tightly coupled work to a single worker when extra coordination fails to pay off.
 
+## 6.5. Phase A, independent-user onboarding
+
+Validate the [restricted participant procedure](peer-onboarding.md) with disposable projects and synthetic identities. Require a local owner decision on an independently confirmed device fingerprint, separate device and scoped worker credentials, single-use invitations, bounded renewal, durable audit, revocation and recovery. The pilot transport must demonstrate the negotiated OpenSSH hybrid key exchange, deny classical fallback and prevent owner shell or general forwarding. These are separate checks from authorization and local key custody.
+
+This candidate awaits independent defensive review. Fixture results cannot establish independent human control, permission to approach a participant, approval to change host policy or readiness for public onboarding. Keep later phases closed.
+
 ## Deliberately deferred
 
 Keep the execution harness replaceable. Defer a proprietary agent runtime, a visual workflow language, a dedicated graph database, a marketplace of fixed personas, direct EdubaWare integration and general application hosting. Start with authorized views of existing dependencies, blockers and evidence. Revisit larger additions when observed work exposes a gap. Local operation remains independent of public services.

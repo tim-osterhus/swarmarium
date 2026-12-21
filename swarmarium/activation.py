@@ -14,6 +14,7 @@ from uuid import uuid4
 
 from . import codex_activation as codex
 from .activation_view import PRIORITIES
+from .peer_secrets import unseal
 from .client import SwarmariumAPIError, SwarmariumClient
 from .codex_activation import Hold
 from .enrollment_cli import EnrollmentFileError, open_new_private_file, read_private_json, require_private
@@ -62,7 +63,7 @@ def registration(root, *, passive=False):
 def read_view(cfg, watched, mcp_client=None):
     path = Path(cfg["token_file"])
     require_private(path)
-    token = path.read_text(encoding="ascii").strip()
+    token = unseal("worker", path.read_text(encoding="ascii").strip(), cfg["gateway"])
     if not token or not token.isprintable() or any(c.isspace() for c in token):
         raise Hold("invalid_credential")
     client = SwarmariumClient(cfg["gateway"], token, timeout=0.75 if mcp_client is not None else 3)

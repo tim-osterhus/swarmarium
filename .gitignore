@@ -32,6 +32,7 @@ env/
 
 # Local pairing and worker credentials
 *.token
+*.wrap
 invitation.json
 invite.json
 

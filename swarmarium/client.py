@@ -14,13 +14,15 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
+from . import peer_secrets
+from .enrollment_cli import EnrollmentFileError, require_private
 from .models import ValidationError
 from .workspace import validate_manifest
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
-def token_from_env() -> str | None:
+def token_from_env(authority: str | None = None) -> str | None:
     """Load only the worker credential. A paired device key stays with its owner."""
     token = os.environ.get("SWARMARIUM_TOKEN")
     filename = os.environ.get("SWARMARIUM_TOKEN_FILE")
@@ -30,7 +32,11 @@ def token_from_env() -> str | None:
         raise ValueError("Configure only one of SWARMARIUM_TOKEN and SWARMARIUM_TOKEN_FILE")
     try:
         token = Path(filename).read_text(encoding="ascii").strip()
-    except (OSError, UnicodeError):
+        if token.startswith(peer_secrets.PREFIX):
+            require_private(Path(filename))
+            endpoint = authority if authority is not None else os.environ.get("SWARMARIUM_URL", "")
+            token = peer_secrets.unseal("worker", token, endpoint)
+    except (OSError, UnicodeError, EnrollmentFileError):
         raise ValueError("Could not read SWARMARIUM_TOKEN_FILE") from None
     if not token or not token.isprintable() or any(c.isspace() for c in token):
         raise ValueError("Invalid worker credential file")
@@ -235,16 +241,19 @@ class SwarmariumClient:
         self, invitation: str, *, installation_id: str, device_key: str, agent_token: str,
     ) -> dict[str, Any]:
         _, result = self.request("POST", "/v1/devices/pair", token=invitation, body={
-            "installation_id": installation_id, "device_key": device_key, "agent_token": agent_token,
+            # A legacy gateway rejects this field before auto-granting access.
+            "approval": "owner-v1", "installation_id": installation_id,
+            "device_key": device_key, "agent_token": agent_token,
         })
         return result
 
     def renew_agent(
-        self, device_key: str, *, installation_id: str, agent_token: str,
+        self, device_key: str, *, installation_id: str, agent_token: str, agent_ttl: int | None = None,
     ) -> dict[str, Any]:
-        _, result = self.request("POST", "/v1/devices/renew", token=device_key, body={
-            "installation_id": installation_id, "agent_token": agent_token,
-        })
+        body: dict[str, Any] = {"installation_id": installation_id, "agent_token": agent_token}
+        if agent_ttl is not None:
+            body["agent_ttl"] = agent_ttl
+        _, result = self.request("POST", "/v1/devices/renew", token=device_key, body=body)
         return result
 
     def reserve_budget(self, request: dict[str, Any]) -> dict[str, Any]:

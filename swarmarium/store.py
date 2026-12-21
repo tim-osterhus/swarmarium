@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
 from .auth import DEFAULT_TEST_ACTORS, DUMMY_TOKEN_HASH, hash_token, verify_token
-from . import routing
+from . import enrollment, routing
 from .capabilities import validate_capabilities
 from .models import (
     ALL_PERMISSIONS_SET,
@@ -2451,6 +2451,33 @@ class SqliteStore(AuthorityStore):
         with self._transaction() as conn:
             return self._project_in_txn(conn)
 
+    @staticmethod
+    def _enrollment_tables(conn: sqlite3.Connection) -> None:
+        # Also upgrade existing managed authorities without touching their grants.
+        conn.execute("""CREATE TABLE IF NOT EXISTS enrollment_requests (
+            invitation_hash TEXT PRIMARY KEY REFERENCES enrollment_invitations(invitation_hash),
+            device_hash TEXT NOT NULL, worker_hash TEXT NOT NULL, fingerprint TEXT NOT NULL UNIQUE,
+            decision TEXT, decided_at_ms INTEGER
+        )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS enrollment_events (
+            event_id INTEGER PRIMARY KEY, at_ms INTEGER NOT NULL,
+            action TEXT NOT NULL, details_json TEXT NOT NULL
+        )""")
+
+    @staticmethod
+    def _enrollment_event(conn: sqlite3.Connection, now: int, action: str, **details: Any) -> None:
+        conn.execute("INSERT INTO enrollment_events (at_ms, action, details_json) VALUES (?, ?, ?)",
+                     (now, action, canonical_json(details)))
+
+    def enrollment_history(self) -> list[dict[str, Any]]:
+        with self._transaction() as conn:
+            self._project_in_txn(conn)
+            if not conn.execute("SELECT 1 FROM sqlite_schema WHERE name='enrollment_events'").fetchone():
+                return []
+            return [dict(event_id=i, at_ms=t, action=a, **json.loads(details))
+                    for i, t, a, details in conn.execute(
+                        "SELECT event_id, at_ms, action, details_json FROM enrollment_events ORDER BY event_id")]
+
     def create_invitation(
         self,
         *,
@@ -2458,8 +2485,8 @@ class SqliteStore(AuthorityStore):
         agent_id: str,
         member_id: str,
         permissions: list[str],
-        invite_ttl: int = 600,
-        agent_ttl: int = 3600,
+        invite_ttl: int = enrollment.INVITE_TTL,
+        agent_ttl: int = enrollment.AGENT_TTL,
     ) -> dict[str, Any]:
         device_id = self._validate_enrollment_id(device_id, "device_id")
         agent_id = self._validate_enrollment_id(agent_id, "agent_id")
@@ -2473,14 +2500,15 @@ class SqliteStore(AuthorityStore):
         if "work:read" not in permissions:
             raise ValidationError("VALIDATION_ERROR", "permissions must include work:read")
         perms = list(validate_permissions(permissions))
-        invite_ttl = validate_strict_int(invite_ttl, "invite_ttl", min_value=1, max_value=86400)
-        agent_ttl = validate_strict_int(agent_ttl, "agent_ttl", min_value=1, max_value=86400)
+        invite_ttl = enrollment.invitation_seconds(invite_ttl)
+        agent_ttl = enrollment.worker_seconds(agent_ttl)
 
         invitation = secrets.token_urlsafe(32)
         invitation_hash = hash_token(invitation)
         with self._transaction(write=True) as conn:
             project = self._project_in_txn(conn)
             now_ms = self._now_ms()
+            self._enrollment_tables(conn)
             expires_at_ms = now_ms + invite_ttl * 1000
             conflict = conn.execute(
                 """SELECT EXISTS (SELECT 1 FROM actors WHERE actor_id = ?)
@@ -2488,7 +2516,8 @@ class SqliteStore(AuthorityStore):
                    OR EXISTS (
                        SELECT 1 FROM enrollment_invitations
                        WHERE (device_id = ? OR agent_id = ?) AND expires_at_ms > ?
-                       AND paired_at_ms IS NULL AND revoked_at_ms IS NULL
+                       AND revoked_at_ms IS NULL AND (paired_at_ms IS NULL OR invitation_hash IN
+                           (SELECT invitation_hash FROM enrollment_requests WHERE decision IS NULL))
                    )""",
                 (agent_id, device_id, device_id, agent_id, now_ms),
             ).fetchone()[0]
@@ -2497,6 +2526,9 @@ class SqliteStore(AuthorityStore):
                     "ENROLLMENT_CONFLICT", "Device or agent already has a pairing or active invitation"
                 )
             self._reserve_enrollment_hashes(conn, invitation_hash)
+            self._enrollment_event(conn, now_ms, "invited", member_id=member_id, device_id=device_id,
+                                   agent_id=agent_id, permissions=perms, agent_ttl=agent_ttl,
+                                   expires_at_ms=expires_at_ms)
             conn.execute(
                 """INSERT INTO enrollment_invitations (
                        invitation_hash, member_id, device_id, agent_id, permissions_json, agent_ttl,
@@ -2533,7 +2565,7 @@ class SqliteStore(AuthorityStore):
             now_ms = self._now_ms()
             with _cursor(conn) as cur:
                 cur.execute(
-                    """SELECT invitation_hash, member_id, device_id, agent_id, permissions_json, agent_ttl
+                    """SELECT invitation_hash, member_id, device_id, agent_id, permissions_json, agent_ttl, expires_at_ms
                        FROM enrollment_invitations WHERE invitation_hash = ? AND expires_at_ms > ?
                        AND paired_at_ms IS NULL AND revoked_at_ms IS NULL""",
                     (invitation_hash, now_ms),
@@ -2542,7 +2574,67 @@ class SqliteStore(AuthorityStore):
             if grant is None or not verify_token(invitation, grant["invitation_hash"]):
                 raise AuthenticationError("UNAUTHORIZED", "Invalid enrollment credential")
 
+            self._enrollment_tables(conn)
             self._reserve_enrollment_hashes(conn, device_hash, worker_hash)
+            confirmation = enrollment.fingerprint(
+                {**self._enrollment_metadata(project, grant, grant["expires_at_ms"]),
+                 "agent_ttl": grant["agent_ttl"], "invitation": invitation}, device_key, agent_token,
+            )
+            conn.execute(
+                """INSERT INTO enrollment_requests (invitation_hash, device_hash, worker_hash, fingerprint)
+                   VALUES (?, ?, ?, ?)""", (invitation_hash, device_hash, worker_hash, confirmation),
+            )
+            # Consume immediately, even on loss of the response. Neither bearer is active.
+            conn.execute("UPDATE enrollment_invitations SET paired_at_ms=? WHERE invitation_hash=?",
+                         (now_ms, invitation_hash))
+            self._enrollment_event(conn, now_ms, "requested", device_id=grant["device_id"],
+                                   agent_id=grant["agent_id"], fingerprint=confirmation)
+        return {**self._enrollment_metadata(project, grant, grant["expires_at_ms"]),
+                "status": "pending", "fingerprint": confirmation, "agent_ttl": grant["agent_ttl"]}
+
+    _PENDING_SQL = """
+        SELECT i.*, r.fingerprint, r.worker_hash, r.device_hash FROM enrollment_requests r
+        JOIN enrollment_invitations i USING (invitation_hash)
+        WHERE r.decision IS NULL AND i.revoked_at_ms IS NULL AND i.expires_at_ms > ?
+    """
+
+    def pending_devices(self) -> list[dict[str, Any]]:
+        with self._transaction() as conn:
+            project = self._project_in_txn(conn)
+            if not conn.execute("SELECT 1 FROM sqlite_schema WHERE name='enrollment_requests'").fetchone():
+                return []
+            with _cursor(conn) as cur:
+                cur.execute(self._PENDING_SQL + " ORDER BY i.paired_at_ms", (self._now_ms(),))
+                pending = []
+                while (grant := _fetchone_dict(cur)) is not None:
+                    pending.append({**self._enrollment_metadata(project, grant, grant["expires_at_ms"]),
+                                    "fingerprint": grant["fingerprint"], "agent_ttl": grant["agent_ttl"]})
+                return pending
+
+    def decide_device(self, device_id: str, fingerprint: str, *, approve: bool) -> dict[str, Any]:
+        """Owner-local only. An exact, still pending request must win the write transaction."""
+        device_id = self._validate_enrollment_id(device_id, "device_id")
+        fingerprint = validate_sha256(fingerprint, "fingerprint")
+        if type(approve) is not bool:
+            raise ValidationError("VALIDATION_ERROR", "Expected an explicit owner decision")
+        with self._transaction(write=True) as conn:
+            project = self._project_in_txn(conn)
+            self._enrollment_tables(conn)
+            now_ms = self._now_ms()
+            with _cursor(conn) as cur:
+                cur.execute(self._PENDING_SQL + " AND i.device_id=? AND r.fingerprint=?",
+                            (now_ms, device_id, fingerprint))
+                grant = _fetchone_dict(cur)
+            if grant is None:
+                raise ConflictError("NO_PENDING_DEVICE", "No matching unexpired pending enrollment")
+            action = "approved" if approve else "declined"
+            conn.execute("UPDATE enrollment_requests SET decision=?, decided_at_ms=? WHERE fingerprint=?",
+                         (action, now_ms, fingerprint))
+            self._enrollment_event(conn, now_ms, action, device_id=device_id, agent_id=grant["agent_id"],
+                                   fingerprint=fingerprint, agent_ttl=grant["agent_ttl"])
+            if not approve:
+                return {"device_id": device_id, "status": action}
+            worker_hash, device_hash = grant["worker_hash"], grant["device_hash"]
             expires_at_ms = now_ms + grant["agent_ttl"] * 1000
             conn.execute(
                 """INSERT INTO actors (
@@ -2561,10 +2653,6 @@ class SqliteStore(AuthorityStore):
                     grant["device_id"], grant["agent_id"], grant["member_id"], device_hash,
                     grant["agent_ttl"], now_ms, expires_at_ms,
                 ),
-            )
-            conn.execute(
-                "UPDATE enrollment_invitations SET paired_at_ms = ? WHERE invitation_hash = ?",
-                (now_ms, invitation_hash),
             )
         return self._enrollment_metadata(project, grant, expires_at_ms)
 
@@ -2587,7 +2675,9 @@ class SqliteStore(AuthorityStore):
             raise AuthenticationError("UNAUTHORIZED", "Invalid enrollment credential")
         return grant
 
-    def renew_agent(self, device_key: str, *, installation_id: str, agent_token: str) -> dict[str, Any]:
+    def renew_agent(
+        self, device_key: str, *, installation_id: str, agent_token: str, agent_ttl: int | None = None,
+    ) -> dict[str, Any]:
         installation_id = self._validate_enrollment_id(installation_id, "installation_id")
         worker_hash = self._enrollment_token_hash(agent_token, "agent_token")
         with self._transaction(write=True) as conn:
@@ -2595,8 +2685,14 @@ class SqliteStore(AuthorityStore):
             grant = self._device_in_txn(conn, device_key, installation_id, project)
 
             now_ms = self._now_ms()
+            lifetime = grant["agent_ttl"] if agent_ttl is None else enrollment.worker_seconds(agent_ttl)
+            if lifetime > grant["agent_ttl"]:
+                raise AuthorizationError("TTL_NOT_GRANTED", "Requested duration exceeds the owner grant")
+            self._enrollment_tables(conn)
             self._reserve_enrollment_hashes(conn, worker_hash)
-            expires_at_ms = now_ms + grant["agent_ttl"] * 1000
+            expires_at_ms = now_ms + lifetime * 1000
+            self._enrollment_event(conn, now_ms, "renewed", device_id=grant["device_id"],
+                                   agent_id=grant["agent_id"], agent_ttl=lifetime, expires_at_ms=expires_at_ms)
             conn.execute(
                 "UPDATE actors SET token_hash = ?, updated_at_ms = ? WHERE actor_id = ?",
                 (worker_hash, now_ms, grant["agent_id"]),
@@ -2618,9 +2714,11 @@ class SqliteStore(AuthorityStore):
         with self._transaction(write=True) as conn:
             self._project_in_txn(conn)
             now_ms = self._now_ms()
+            self._enrollment_tables(conn)
             invitations = conn.execute(
                 f"""UPDATE enrollment_invitations SET revoked_at_ms = ?
-                    WHERE {selector} = ? AND paired_at_ms IS NULL AND revoked_at_ms IS NULL""",
+                    WHERE {selector} = ? AND revoked_at_ms IS NULL AND (paired_at_ms IS NULL OR
+                        invitation_hash IN (SELECT invitation_hash FROM enrollment_requests WHERE decision IS NULL))""",
                 (now_ms, selected_id),
             ).rowcount
             revoked_agent = conn.execute(
@@ -2641,6 +2739,8 @@ class SqliteStore(AuthorityStore):
                        WHERE device_id = ? AND device_revoked_at_ms IS NULL""",
                     (now_ms, selected_id),
                 ).rowcount
+            if invitations or revoked_agent or devices:
+                self._enrollment_event(conn, now_ms, "revoked", **{selector: selected_id})
         return {
             selector: selected_id,
             "revoked_invitations": invitations,
