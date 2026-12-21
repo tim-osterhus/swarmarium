@@ -5,12 +5,14 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+from typing import TYPE_CHECKING
 
 from swarmarium.models import (
     AuthorizationError, ConflictError, NotFoundError, ValidationError, canonical_json,
     validate_actor_id, validate_strict_int,
 )
-from swarmarium.store import SqliteStore
+if TYPE_CHECKING:
+    from swarmarium.store import SqliteStore
 
 _MAX = (1 << 53) - 1
 _OFFER = {"pool", "unit", "agents", "models", "parallel", "reset_at_ms", "expires_at_ms"}
@@ -190,21 +192,46 @@ def device_action(store: SqliteStore, token: str, action: str, data: dict) -> di
         return {"active": active, **totals, "remaining": max(0, offer["capacity"] - sum(totals.values())) if active else 0}
 
 
+def check_capacity(conn, key, offer, amount):
+    _, cap = _project(conn)
+    if sum(_totals(conn, key).values()) + amount > offer["capacity"]:
+        raise ConflictError("CONTRIBUTION_EXHAUSTED", "Insufficient contributed units in this window")
+    if sum(_totals(conn).values()) + amount > cap:
+        raise ConflictError("PROJECT_EXHAUSTED", "Insufficient project budget")
+    # Unknown outcomes remain in flight, even across an allowance reset.
+    in_flight = conn.execute(
+        "SELECT COUNT(*) FROM budget_operations WHERE member_id=? AND pool=? AND actual IS NULL", key[:2],
+    ).fetchone()[0]
+    if in_flight >= offer["parallel"]:
+        raise ConflictError("CONCURRENCY_LIMIT", "Contributor concurrency limit reached")
+
+
 def reserve(store: SqliteStore, token: str, data: dict) -> dict:
     """Reserve once for the current holder. A replay is never permission to run again."""
-    _fields(data, _RESERVE)
+    from . import routing
+
+    _fields(data, _RESERVE | ({"input_sha256"} if "input_sha256" in data else set()))
     for name in ("operation_id", "work_order_id", "pool", "model"):
         _label(data[name])
     for name in ("expected_version", "fence_token", "amount", "reset_at_ms"):
         _amount(data[name], name, 1)
     with store._transaction(write=True) as conn:
         _, actor, _ = store._session_access_in_txn(conn, token)
-        store._require_permission(actor, "work:claim")
         wo = store._load_work_order(conn, data["work_order_id"])
-        now = store._require_active_claim(
-            wo, actor, data["expected_version"], data["fence_token"], operation="budgeted",
-        )
-        unit, cap = _project(conn)
+        governed = "resource_policy" in wo.payload
+        if governed != ("input_sha256" in data):
+            raise ValidationError("INVALID_REQUEST", "Only governed orders require an input digest")
+        if governed and wo.status == "SUBMITTED":
+            store._require_permission(actor, "work:review")
+            now = store._now_ms()
+            if wo.version != data["expected_version"] or wo.fence_token != data["fence_token"]:
+                raise ConflictError("STALE_REVIEW", "Review version or fence changed")
+        else:
+            store._require_permission(actor, "work:claim")
+            now = store._require_active_claim(
+                wo, actor, data["expected_version"], data["fence_token"], operation="budgeted",
+            )
+        unit, _ = _project(conn)
         if data["unit"] != unit:
             raise ConflictError("UNIT_MISMATCH", "Use the project accounting unit")
         member = conn.execute("SELECT member_id FROM enrolled_devices WHERE agent_id=?",
@@ -233,19 +260,20 @@ def reserve(store: SqliteStore, token: str, data: dict) -> dict:
                 raise ConflictError("OPERATION_CONFLICT", "Operation already reserved with different inputs")
             return {"replayed": True, "unit": unit, "state": "settled" if previous[2] is not None else "held"}
 
+        expires = None
+        if governed:
+            plan = routing.plan(store, conn, wo, actor.actor_id, now)
+            if plan.get("request") != {k: v for k, v in data.items() if k != "operation_id"}:
+                raise ConflictError("ROUTE_UNAVAILABLE", "No matching admission. Refresh the work order")
+            expires = plan["expires_at_ms"]
+        else:
+            check_capacity(conn, key, offer, data["amount"])
         amount = data["amount"]
-        if sum(_totals(conn, key).values()) + amount > offer["capacity"]:
-            raise ConflictError("CONTRIBUTION_EXHAUSTED", "Insufficient contributed units in this window")
-        if sum(_totals(conn).values()) + amount > cap:
-            raise ConflictError("PROJECT_EXHAUSTED", "Insufficient project budget")
-        # Unknown outcomes remain in flight, even across an allowance reset.
-        in_flight = conn.execute(
-            "SELECT COUNT(*) FROM budget_operations WHERE member_id=? AND pool=? AND actual IS NULL", key[:2],
-        ).fetchone()[0]
-        if in_flight >= offer["parallel"]:
-            raise ConflictError("CONCURRENCY_LIMIT", "Contributor concurrency limit reached")
         conn.execute(
             "INSERT INTO budget_operations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)",
             (operation, *key, actor.actor_id, wo.work_order_id, request, amount, now),
         )
-        return {"replayed": False, "unit": unit, "state": "held"}
+        result = {"replayed": False, "unit": unit, "state": "held"}
+        if governed:
+            result.update(actor_id=actor.actor_id, expires_at_ms=expires)
+        return result

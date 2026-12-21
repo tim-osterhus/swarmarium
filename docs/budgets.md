@@ -1,6 +1,6 @@
 # Contributor budgets
 
-This Step 4 prototype lets an enrolled worker **reserve a declared quantity** before attempting a work-order operation. The project checks its cumulative cap, the contributor's offer and the live lease in one SQLite write transaction. The ledger makes no model calls. Using the ledger is opt-in. It cannot limit spending by unrelated processes or enforce provider billing.
+The Step 4 implementation lets an enrolled worker **reserve a declared quantity** before attempting a work-order operation. The project checks its cumulative cap, the contributor's offer and the live lease in one SQLite write transaction. The ledger makes no model calls. Using the ledger is opt-in. It cannot limit spending by unrelated processes or enforce provider billing.
 
 ## Who holds what
 
@@ -64,7 +64,43 @@ Status shows 70 used, zero reserved and 330 remaining before withdrawal. This is
 
 - The gateway uses server time. An offer cannot outlive its reset. Consent can end early. Replaying an offer cannot increase its limit, undo withdrawal or create an overlapping window. After reset, publish a fresh observation. Earlier charges remain on their original member and window.
 - Unknown operations stay reserved against the project and keep a concurrency slot across expiry, lease transfer and reset. The original issuer can reconcile after withdrawal or lease expiry. Revoking the issuer prevents new reservations and settlement. Preserve any unresolved holds for manual investigation. There is no device replacement or administrative refund path yet.
-- A closed or stale lease, wrong holder, stale version or fence, unlisted model, exhausted contribution and exhausted project cap stop admission. Model names express eligibility only. There is no automatic fallback, paid dispatch or change to reviewer requirements.
+- A closed or stale lease, wrong holder, stale version or fence, unlisted model, exhausted contribution and exhausted project cap stop admission. On ordinary orders, model names express eligibility only. Opt into ordered selection using the policy below.
 - These routes use `POST /v1/budgets/{offer,status,withdraw,settle,reserve}` on enrolled SQLite only. Contributor commands use the device credential and installation ID. Only reserve takes a worker token. Keep device credentials out of MCP, session profiles, checkpoints and prompts. Existing work orders and other backends retain their previous behavior.
 
-Next, exercise [the Step 4 exit check](ROADMAP.md#4-delegate-within-each-contributors-limits) with an owner-controlled executor, verified checkpoint, operation receipts and an unavailable mandatory reviewer. Real provider interruption and independent custody require separate evidence.
+## Governed execution and mandatory reviews
+
+To opt in, configure the project for `requests`, enroll the participants and include this object in the work-order payload. Replace the digest with the SHA-256 of the actual input. Only owner-managed SQLite supports this policy. Use the same names in the enrollment, policy and offers. The implementation treats each model label as a declared family identifier. It does not independently attest a provider or actual model.
+
+```json
+{
+  "resource_policy": {
+    "input_sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    "workers": [
+      {"agent_id": "build-1", "model": "primary"},
+      {"agent_id": "build-1", "model": "alternate"},
+      {"agent_id": "build-2", "model": "primary"}
+    ],
+    "reviewers": [
+      {"agent_id": "verify-1", "model": "independent"}
+    ]
+  }
+}
+```
+
+This example pins the three bytes `abc`. Each participant needs a current grant, a live [session](harnesses.md), an unexpired device offer for its own agent and family, a free concurrency slot and enough contributed and project units. Give separate families different pools only when their underlying allowances really are separate. Each reviewer must belong to a different enrolled member and declare a different family from every worker and other reviewer.
+
+1. Read `resource_status` through CLI `get`, HTTP or the MCP tool `get_work_order`. The first eligible route in policy order wins. Only the selected participant gets its reservation inputs. An active lease protects the current holder. A change in eligibility invalidates an earlier selection at admission. The authority cannot start remote processes.
+2. Claim using the current work-order version. On continuation, verify and restore the selected checkpoint locally. Only its author or designated successor can resume the protected stage. The authority checks the manifest, pinned input and known effects. A new claim advances both version and fence.
+3. Use the local command below, with a stable operation ID and a private receipt directory dedicated to this installation. It checks an ordinary file of at most 512 KiB, requests one unit, verifies a fresh actor-bound permit and counts bytes and line feeds. There is no shell, prompt or provider invocation in the executor.
+
+```sh
+python -m swarmarium budget-execute "$ORDER" --file "$INPUT" --operation-id "$op" --receipts "$HOME/.swarmarium-checks-demo"
+```
+
+4. The local receipt is committed before the command returns. If the response is lost, repeat the same command under the same identity while the stage is current. A completed receipt returns the prior result even if the file has disappeared. A pending attempt or gateway hold without a terminal result requires reconciliation. The issuer calls `budget-settle` with the verified usage. A zero settlement means confirmed non-execution. The issuer attests to usage. Provider consumption is unverified.
+5. To continue elsewhere, include the operation ID as a completed effect in the checkpoint, include the pinned input and name the authorized successor. An exhausted holder cannot consume another member's share. Wait for lease expiry before takeover. For submission include `operation_id` in test evidence and address the last mandatory reviewer. The submitting worker must own a settled operation for this stage.
+6. Each named reviewer uses the same command on the exact submitted artifact and settles its own unit before deciding. Every approval advances the version. Earlier approvals leave the order submitted. Only the last approval or a request for changes produces a completion. The terminal reviewer receives the addressed inbox request. Earlier reviewers currently discover their turn through `get_work_order`. They must poll. Omitted, reordered and substitute reviewers cannot bypass the policy.
+
+When a required participant is offline, missing a grant or out of capacity, the result is `deferred`. A known allowance reset or lease expiry supplies `retry_at_ms` as the earliest time to recheck. Unknown availability returns null. A reset still needs a fresh contribution. Review counts, the roster and family requirements remain unchanged. The ledger relies on local device statements about identity and usage.
+
+See the [acceptance plan](ROADMAP.md#4-delegate-within-each-contributors-limits) for the separate independent-owner and natural provider-interruption tests.

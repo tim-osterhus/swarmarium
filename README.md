@@ -24,7 +24,7 @@ This README covers the current work-order core. The [product v1.0 specification]
 
 For a new project, follow the [owner installation and device pairing guide](docs/owner-setup.md). The setup creates one SQLite project per private directory. It supports single-use invitations, worker expiry, rotation, device revocation and inbox pickup after reconnect. The CLI and MCP accept a worker credential file. Keep owner files and device keys outside the worker's environment.
 
-[Contributor budgets](docs/budgets.md) are an opt-in Step 4 feature for owner-managed SQLite. Reserve declared units against a shared allowance and project cap under a live work-order lease. The ledger does not dispatch model calls.
+[Contributor budgets](docs/budgets.md) are an opt-in Step 4 feature for owner-managed SQLite. Reserve contributed units under a live lease or a named review assignment. Governed orders support ordered fallback, a local file check with recoverable receipts, checkpoint continuation and mandatory review deferral. The ledger does not dispatch model calls.
 
 Use the [session and harness guide](docs/harnesses.md) to publish an explicit capability profile, inspect recent sessions, diagnose a connection or configure an opt-in Codex CLI pickup notice.
 

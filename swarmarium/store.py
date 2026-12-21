@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
 from .auth import DEFAULT_TEST_ACTORS, DUMMY_TOKEN_HASH, hash_token, verify_token
+from . import routing
 from .capabilities import validate_capabilities
 from .models import (
     ALL_PERMISSIONS_SET,
@@ -1054,9 +1055,15 @@ class AuthorityStore:
                     (work_order_id,),
                 )
                 rev_rows = _fetchall_dicts(cur)
+                resource = {}
+                if "resource_policy" in wo.payload:
+                    cur.execute("SELECT * FROM budget_approvals WHERE work_order_id=? ORDER BY rowid", (work_order_id,))
+                    rev_rows = sorted(_fetchall_dicts(cur) + rev_rows, key=lambda r: r["submission_revision"])
+                    resource["resource_status"] = routing.plan(self, conn, wo, actor.actor_id, now_ms)
 
         lease = wo.lease_info(now_ms)
         return {
+            **resource,
             "work_order": wo.to_dict(),
             "lease": None if lease is None else lease.to_dict(),
             "submissions": [self._row_to_submission(r).to_dict() for r in sub_rows],
@@ -1344,6 +1351,8 @@ class AuthorityStore:
                         return cached
 
                 now_ms = self._now_ms()
+                if "resource_policy" in valid_payload:
+                    routing.initialize(self, conn, valid_payload["resource_policy"])
                 work_order_id = f"wo-{uuid.uuid4().hex}"
                 wo = WorkOrder(
                     work_order_id=work_order_id,
@@ -1519,6 +1528,8 @@ class AuthorityStore:
 
                 new_version = wo.version + 1
                 new_fence_token = wo.fence_token + 1
+                if "resource_policy" in wo.payload:
+                    routing.require_claim(self, conn, wo, actor.actor_id, now_ms)
                 lease_expires_at_ms = now_ms + lease_sec * 1000
 
                 with _cursor(conn) as cur:
@@ -1673,6 +1684,8 @@ class AuthorityStore:
             )
             wo = self._load_work_order(conn, wo_id, for_update=True)
             now_ms = self._require_active_claim(wo, actor, exp_ver, fence, operation="checkpointed")
+            if "resource_policy" in wo.payload:
+                routing.require_checkpoint(conn, wo, actor.actor_id, manifest, successor_actor_id, reviewer_actor_id)
             new_version = wo.version + 1
             checkpoint = {
                 "work_order_id": wo_id,
@@ -1827,6 +1840,8 @@ class AuthorityStore:
                 now_ms = self._require_active_claim(
                     wo, actor, exp_ver, fence, operation="submitted"
                 )
+                if "resource_policy" in wo.payload:
+                    routing.require_submission(conn, wo, actor.actor_id, reviewer_actor_id, evidence)
 
                 submission_id = f"sub-{uuid.uuid4().hex}"
                 new_rev = wo.latest_submission_rev + 1
@@ -2075,11 +2090,15 @@ class AuthorityStore:
 
                 now_ms = self._now_ms()
                 review_id = f"rev-{uuid.uuid4().hex}"
+                terminal = ("resource_policy" not in wo.payload or
+                            routing.review_is_terminal(conn, wo, actor.actor_id, valid_verdict))
                 new_status = (
                     WorkOrderStatus.APPROVED.value
                     if valid_verdict == ReviewVerdict.APPROVE.value
                     else WorkOrderStatus.CHANGES_REQUESTED.value
                 )
+                if not terminal:
+                    new_status = WorkOrderStatus.SUBMITTED.value
                 new_version = wo.version + 1
 
                 review = Review(
@@ -2094,8 +2113,9 @@ class AuthorityStore:
                 )
 
                 with _cursor(conn) as cur:
+                    table = "reviews" if terminal else "budget_approvals"
                     cur.execute(
-                        f"INSERT INTO reviews "
+                        f"INSERT INTO {table} "
                         f"(review_id, work_order_id, submission_revision, artifact_sha256, "
                         f"reviewer_actor_id, verdict, notes, created_at_ms) "
                         f"VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph})",
@@ -2140,8 +2160,8 @@ class AuthorityStore:
                         f"SELECT {ph}, 'REVIEW_COMPLETED', {ph}, sender_actor_id, work_order_id, "
                         f"submission_revision, {ph} FROM review_messages "
                         f"WHERE work_order_id = {ph} AND submission_revision = {ph} "
-                        f"AND kind = 'REVIEW_REQUEST'",
-                        (audit_seq, actor.actor_id, valid_verdict, wo_id, sub_rev),
+                        f"AND kind = 'REVIEW_REQUEST' AND {ph}=1",
+                        (audit_seq, actor.actor_id, valid_verdict, wo_id, sub_rev, int(terminal)),
                     )
 
                 updated_wo = WorkOrder(

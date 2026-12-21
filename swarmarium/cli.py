@@ -275,6 +275,12 @@ def build_parser() -> _JsonArgumentParser:
     for field in ("expected-version", "fence-token", "amount", "reset-at-ms"):
         reserve.add_argument(f"--{field}", type=int, required=True)
 
+    execute = subparsers.add_parser("budget-execute", parents=[api_parent], help="Run a pinned byte check or recover its receipt.")
+    execute.add_argument("work_order_id")
+    execute.add_argument("--operation-id", required=True)
+    execute.add_argument("--file", type=Path, required=True)
+    execute.add_argument("--receipts", type=Path, required=True)
+
     # seed-test-actors
     p_seed = subparsers.add_parser(
         "seed-test-actors",
@@ -879,6 +885,19 @@ def _run_command(args: argparse.Namespace) -> int:
         return 0 if result["state"] == "connected" else 1
 
     client = _resolve_client(args)
+
+    if cmd == "budget-execute":
+        from swarmarium.executor import execute
+
+        plan = client.get_work_order(args.work_order_id).get("resource_status", {})
+        request = plan.get("request") or plan.get("receipt_request")
+        if not request or request.get("operation_id", args.operation_id) != args.operation_id:
+            raise _CLIUsageError("ROUTE_UNAVAILABLE", "Check the order for the current route or existing operation")
+        if "checkpoint_version" in plan:
+            client.resume_checkpoint(args.work_order_id)
+        _emit_stdout_json(execute(client, {**request, "operation_id": args.operation_id}, args.file,
+                                  request["input_sha256"], args.receipts))
+        return 0
 
     if cmd == "budget-reserve":
         request = {key: getattr(args, key) for key in (

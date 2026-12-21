@@ -1070,6 +1070,8 @@ class SpacetimeStore(AuthorityStore):
             valid_payload = validate_payload_dict(
                 payload, "payload", allow_none=True, allow_empty=True
             )
+            if "resource_policy" in valid_payload:
+                raise ValidationError("POLICY_UNSUPPORTED", "Resource policy requires enrolled SQLite")
             payload_json = _canonical_utf8_json(valid_payload, "payload")
         except (BadRequestError, ValidationError):
             self._verify_auth_before_local_validation_error(token_hash, "work:create")
