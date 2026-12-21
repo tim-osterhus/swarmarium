@@ -5,9 +5,10 @@ The [North Star](swarmarium-north-star.txt) is universal coordination for indepe
 | Start here | What to look for |
 | --- | --- |
 | [Architecture decision](architecture-decision.md) | Hosting, identity, consent and the boundary between files, coordination and execution |
-| [Development roadmap](ROADMAP.md) | Three-machine pilots, merged portable recovery, remaining allowance test and Step 3 progress |
-| [Private owner setup](owner-setup.md) | Install the Step 3 candidate, pair a device, pick up decisions and revoke access |
+| [Development roadmap](ROADMAP.md) | Three-machine pilots, merged portable recovery, merged Step 3, open owner and allowance tests and Step 4 progress |
+| [Private owner setup](owner-setup.md) | Install the private authority, pair a device, pick up decisions and revoke access |
 | [Sessions and harnesses](harnesses.md) | Capability discovery, connection diagnostics, Codex hooks and the three-machine owner test |
+| [Contributor budgets](budgets.md) | Test consent, per-member usage windows and shared reservations on the Step 4 branch |
 | [Parallel Web development](ROADMAP.md#parallel-web-development) | Ownership, work orders, design and release decisions, and evidence from the first handoffs |
 | [v1.0 specification](swarmarium-v1.0.md) | Protocol invariants, fresh-agent test, operational targets and comparative benchmarks |
 | [Design influences](architecture-decision.md#design-influences-and-limits) | Theo's investigation, EdubaWare, ICM and Jake Van Clief's nine demonstrations |

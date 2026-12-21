@@ -1,6 +1,6 @@
 # Private owner installation and device pairing
 
-This Step 3 candidate targets one owner-operated SQLite project on a workstation or server. The owner is the operating system account that controls the authority directory. The owner chooses member, device and agent IDs. These are local labels, with one agent per paired device in this version. A device credential can rotate its own worker credential. It cannot change project permissions.
+The owner setup targets one owner-operated SQLite project on a workstation or server. The owner is the operating system account that controls the authority directory. The owner chooses member, device and agent IDs. These are local labels, with one agent per paired device in this version. A device credential can rotate its own worker credential. It cannot change project permissions. In projects with [contributor budgets](budgets.md) enabled, the device key also controls its own contribution and settlement.
 
 Existing SQLite projects, PostgreSQL and SpacetimeDB retain their previous provisioning. Keep the disposable seeded walkthrough separate. Never use a test actor for real work.
 

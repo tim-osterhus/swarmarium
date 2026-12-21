@@ -2531,25 +2531,31 @@ class SqliteStore(AuthorityStore):
             )
         return self._enrollment_metadata(project, grant, expires_at_ms)
 
+    def _device_in_txn(
+        self, conn: sqlite3.Connection, device_key: str, installation_id: str, project: dict[str, Any],
+    ) -> dict[str, Any]:
+        device_hash = self._enrollment_token_hash(device_key, "device_key", bearer=True)
+        if installation_id != project["installation_id"]:
+            raise AuthenticationError("UNAUTHORIZED", "Invalid enrollment credential")
+        with _cursor(conn) as cur:
+            cur.execute(
+                """SELECT e.device_hash, e.member_id, e.device_id, e.agent_id, a.permissions_json, e.agent_ttl
+                   FROM enrolled_devices AS e JOIN actors AS a ON a.actor_id = e.agent_id
+                   WHERE e.device_hash = ? AND a.active = 1
+                   AND e.device_revoked_at_ms IS NULL AND e.agent_revoked_at_ms IS NULL""",
+                (device_hash,),
+            )
+            grant = _fetchone_dict(cur)
+        if grant is None or not verify_token(device_key, grant["device_hash"]):
+            raise AuthenticationError("UNAUTHORIZED", "Invalid enrollment credential")
+        return grant
+
     def renew_agent(self, device_key: str, *, installation_id: str, agent_token: str) -> dict[str, Any]:
         installation_id = self._validate_enrollment_id(installation_id, "installation_id")
-        device_hash = self._enrollment_token_hash(device_key, "device_key", bearer=True)
         worker_hash = self._enrollment_token_hash(agent_token, "agent_token")
         with self._transaction(write=True) as conn:
             project = self._project_in_txn(conn)
-            if installation_id != project["installation_id"]:
-                raise AuthenticationError("UNAUTHORIZED", "Invalid enrollment credential")
-            with _cursor(conn) as cur:
-                cur.execute(
-                    """SELECT e.device_hash, e.member_id, e.device_id, e.agent_id, a.permissions_json, e.agent_ttl
-                       FROM enrolled_devices AS e JOIN actors AS a ON a.actor_id = e.agent_id
-                       WHERE e.device_hash = ? AND a.active = 1
-                       AND e.device_revoked_at_ms IS NULL AND e.agent_revoked_at_ms IS NULL""",
-                    (device_hash,),
-                )
-                grant = _fetchone_dict(cur)
-            if grant is None or not verify_token(device_key, grant["device_hash"]):
-                raise AuthenticationError("UNAUTHORIZED", "Invalid enrollment credential")
+            grant = self._device_in_txn(conn, device_key, installation_id, project)
 
             now_ms = self._now_ms()
             self._reserve_enrollment_hashes(conn, worker_hash)

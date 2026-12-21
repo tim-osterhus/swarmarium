@@ -22,7 +22,9 @@ This README covers the current work-order core. The [product v1.0 specification]
 
 ## Private owner setup
 
-For a new project, follow the [owner installation and device pairing guide](docs/owner-setup.md). The Step 3 candidate creates one SQLite project per private directory. It supports single-use invitations, worker expiry, rotation, device revocation and inbox pickup after reconnect. The CLI and MCP accept a worker credential file. Keep owner files and device keys outside the worker's environment.
+For a new project, follow the [owner installation and device pairing guide](docs/owner-setup.md). The setup creates one SQLite project per private directory. It supports single-use invitations, worker expiry, rotation, device revocation and inbox pickup after reconnect. The CLI and MCP accept a worker credential file. Keep owner files and device keys outside the worker's environment.
+
+[Contributor budgets](docs/budgets.md) are an opt-in Step 4 feature for owner-managed SQLite. Reserve declared units against a shared allowance and project cap under a live work-order lease. The ledger does not dispatch model calls.
 
 Use the [session and harness guide](docs/harnesses.md) to publish an explicit capability profile, inspect recent sessions, diagnose a connection or configure an opt-in Codex CLI pickup notice.
 
@@ -249,4 +251,4 @@ Each PostgreSQL test creates an isolated disposable schema (`swarmarium_test_<uu
   - SQLite runs in `WAL` mode with `BEGIN IMMEDIATE` write serialization and `BEGIN` snapshot reads suitable for single-host dogfooding.
   - PostgreSQL write transactions run under `SET TRANSACTION ISOLATION LEVEL READ COMMITTED READ WRITE` and acquire a schema-scoped transaction advisory lock (`SELECT pg_advisory_xact_lock(<namespace>, hashtext(COALESCE(current_schema(), '')))`) before reading actors/idempotency/orders or allocating `BIGSERIAL` audit sequences (with `SELECT ... FOR UPDATE` defense-in-depth), guaranteeing commit-ordered audit cursors across work orders without leaking session lock state on pooled connections.
   - PostgreSQL read transactions (`get_work_order`, `list_work_orders`, `list_audit_events`, `authenticate`, `health_check`) run under `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY` for consistent MVCC snapshots across multi-query reads without acquiring or blocking on the write advisory lock.
-- **Test coverage.** The merged Step 2.5 revision passed 120 tests on Windows with SQLite, PostgreSQL and SpacetimeDB enabled. See the [delivery pilot](docs/ROADMAP.md#2-deliver-messages-and-completions-reliably) for the separate Linux and MacBook checks.
+- **Test coverage.** The merged Step 3 revision passed 173 tests on Windows with SQLite, PostgreSQL and SpacetimeDB enabled. See the [delivery pilot](docs/ROADMAP.md#2-deliver-messages-and-completions-reliably) for the separate Linux and MacBook checks.

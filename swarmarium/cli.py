@@ -13,8 +13,10 @@ import re
 import secrets
 import ssl
 import sys
+import time
 from typing import Any, NoReturn, Sequence
 
+from swarmarium import budgets
 from swarmarium.capabilities import load_profile
 from swarmarium.client import SwarmariumAPIError, SwarmariumClient, token_from_env
 from swarmarium.enrollment_cli import (
@@ -249,6 +251,29 @@ def build_parser() -> _JsonArgumentParser:
     p_renew = subparsers.add_parser("renew", help="Rotate a worker credential with the paired device key.")
     p_renew.add_argument("--url", required=True)
     p_renew.add_argument("--identity", type=Path, required=True)
+
+    cap = subparsers.add_parser("budget-set", help="Set the private project's cumulative admission cap.")
+    cap.add_argument("--home", type=Path, required=True)
+    cap.add_argument("--unit", choices=["requests", "tokens"], required=True)
+    cap.add_argument("--limit", required=True, type=int)
+    for action in ("offer", "status", "withdraw", "settle"):
+        entry = subparsers.add_parser(f"budget-{action}", help=f"Contributor device budget {action}.")
+        entry.add_argument("--url", required=True)
+        entry.add_argument("--identity", type=Path, required=True)
+        if action == "offer":
+            entry.add_argument("--profile", type=Path, required=True)
+        elif action == "settle":
+            entry.add_argument("--operation-id", required=True)
+            entry.add_argument("--actual", type=int, required=True)
+        else:
+            entry.add_argument("--pool", required=True)
+            entry.add_argument("--reset-at-ms", type=int, required=True)
+
+    reserve = subparsers.add_parser("budget-reserve", parents=[api_parent], help="Hold units for a live claim.")
+    for field in ("operation-id", "work-order-id", "pool", "model", "unit"):
+        reserve.add_argument(f"--{field}", required=True)
+    for field in ("expected-version", "fence-token", "amount", "reset-at-ms"):
+        reserve.add_argument(f"--{field}", type=int, required=True)
 
     # seed-test-actors
     p_seed = subparsers.add_parser(
@@ -585,6 +610,8 @@ def _cmd_owner(args: argparse.Namespace) -> int:
     try:
         if args.command == "init":
             result = store.initialize_project(args.owner, args.project)
+        elif args.command == "budget-set":
+            result = budgets.configure(store, args.unit, args.limit)
         elif args.command == "revoke":
             result = store.revoke_access(device_id=args.device, agent_id=args.agent)
         else:
@@ -634,6 +661,31 @@ def _identity_metadata(
     return {**metadata, "permissions": permissions, "expires_at_ms": expires_at}
 
 
+def _device_budget(args: argparse.Namespace, client: SwarmariumClient, device_key: str, installation_id: str) -> int:
+    action = args.command.removeprefix("budget-")
+    if action == "offer":
+        data = budgets.contribution(read_private_json(args.profile), time.time_ns() // 1_000_000)
+    elif action == "settle":
+        data = {"operation_id": args.operation_id, "actual": args.actual}
+    else:
+        data = {"pool": args.pool, "reset_at_ms": args.reset_at_ms}
+    try:
+        result = client.device_budget(device_key, installation_id, action, data)
+    except SwarmariumAPIError as exc:
+        raise SwarmariumAPIError(exc.status_code, "BUDGET_FAILED", "Contributor budget request failed") from None
+    # Do not print arbitrary server text from a device-authenticated request.
+    fields = {
+        "offer": {"capacity": int, "replayed": bool},
+        "status": {"used": int, "reserved": int, "remaining": int, "active": bool},
+        "withdraw": {"withdrawn": bool},
+        "settle": {"actual": int, "replayed": bool},
+    }[action]
+    if result.keys() != fields.keys() or any(type(result[k]) is not kind for k, kind in fields.items()):
+        raise SwarmariumAPIError(0, "INVALID_RESPONSE", "Invalid contributor budget response")
+    _emit_stdout_json(result)
+    return 0
+
+
 def _cmd_enroll(args: argparse.Namespace) -> int:
     try:
         client = SwarmariumClient(args.url)
@@ -677,6 +729,8 @@ def _cmd_enroll(args: argparse.Namespace) -> int:
                 raise EnrollmentFileError("Could not read device credential file") from None
             if not _CREDENTIAL_PATTERN.fullmatch(device_key):
                 raise EnrollmentFileError("Invalid device credential file")
+            if args.command.startswith("budget-"):
+                return _device_budget(args, client, device_key, installation_id)
             try:
                 result = client.renew_agent(device_key, installation_id=installation_id, agent_token=agent_token)
             except SwarmariumAPIError as exc:
@@ -811,9 +865,9 @@ def _run_command(args: argparse.Namespace) -> int:
         return _cmd_seed_test_actors(args)
     if cmd == "serve":
         return _cmd_serve(args)
-    if cmd in ("init", "invite", "revoke"):
+    if cmd in ("init", "invite", "revoke", "budget-set"):
         return _cmd_owner(args)
-    if cmd in ("pair", "renew"):
+    if cmd in ("pair", "renew", "budget-offer", "budget-status", "budget-withdraw", "budget-settle"):
         return _cmd_enroll(args)
 
     if cmd == "connect":
@@ -825,6 +879,14 @@ def _run_command(args: argparse.Namespace) -> int:
         return 0 if result["state"] == "connected" else 1
 
     client = _resolve_client(args)
+
+    if cmd == "budget-reserve":
+        request = {key: getattr(args, key) for key in (
+            "operation_id", "work_order_id", "pool", "model", "unit", "amount",
+            "expected_version", "fence_token", "reset_at_ms",
+        )}
+        _emit_stdout_json(client.reserve_budget(request))
+        return 0
 
     if cmd == "health":
         _emit_stdout_json(client.health())

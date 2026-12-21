@@ -69,6 +69,8 @@ One operator may use two separate OS logins or devices, each with a private Code
 
 This demonstrates isolation and revocation under one operator. Independent consent, custody and the ability to refuse work require a second operator. The [native test](native-codex.md) covers grant separation on one Windows host. In a separate control, a Windows verifier was denied creation and lost access before the Omarchy Codex MCP worker acknowledged its completion. When comparing two provider logins, check only the active account locally and report a match or mismatch. A matching account is a test precondition. The project authenticates the enrolled device and worker. Separate billing, limits and actual model usage need their own evidence.
 
+On December 20, 2026 the designated second login matched locally on the MacBook. The outbound Darwin verifier recovered an observed request, checked 18 files and six test inputs and issued one approval after replay. The Omarchy worker reported 22 passing tests. After reviewer revocation, Omarchy acknowledged the decision through native Codex MCP. Windows verified cleanup and measured 15.563 seconds from creation to acknowledgment. No inference ran. One person controlled the two logins. Keep the following acceptance check open.
+
 ## Three-machine acceptance
 
 The rehearsal can demonstrate transport and recovery with one owner. For the actual exit check, record who controls the process, credential custody, refusal and revocation on each machine. Use an isolated project and a public-safe fixture. Obtain consent before sharing any material.

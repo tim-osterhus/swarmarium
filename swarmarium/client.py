@@ -247,6 +247,19 @@ class SwarmariumClient:
         })
         return result
 
+    def reserve_budget(self, request: dict[str, Any]) -> dict[str, Any]:
+        _, result = self.request("POST", "/v1/budgets/reserve", body=request)
+        return result
+
+    def device_budget(
+        self, device_key: str, installation_id: str, action: str, data: dict[str, Any],
+    ) -> dict[str, Any]:
+        if action not in ("offer", "status", "withdraw", "settle"):
+            raise ValueError("Invalid device budget action")
+        _, result = self.request("POST", f"/v1/budgets/{action}", token=device_key,
+                                 body={**data, "installation_id": installation_id})
+        return result
+
     def health(self) -> dict[str, Any]:
         _, body = self.request("GET", "/v1/health", include_auth=False)
         return body
