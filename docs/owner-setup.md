@@ -13,14 +13,22 @@ python -m pip wheel --no-deps --wheel-dir wheels .
 python -m venv .venv
 ```
 
-On Windows, after creating the virtual environment, use the following commands. On Linux or macOS use `.venv/bin/python` in place of `.venv\Scripts\python.exe`.
+For the base authority on Windows, use the following commands after creating the virtual environment. On Linux or macOS use `.venv/bin/python` in place of `.venv\Scripts\python.exe`.
 
 ```powershell
 .venv\Scripts\python.exe -m pip install --no-index --find-links wheels swarmarium
 .venv\Scripts\python.exe -m swarmarium --help
 ```
 
-For the optional MCP server, install `".[mcp]"` from the same source revision or install the wheel with its MCP dependencies. Find the companion skill at `share/swarmarium/skills/swarmarium` under the virtual environment. Pin the actual wheel digest because development builds can share a package version.
+For a protected worker running MCP, use a fresh environment and install the verified wheel with both extras. Substitute the actual wheel filename. The build above creates only the project wheel. Offline installation also requires compatible dependency wheels for the participant's platform in `wheels`.
+
+```sh
+python -m pip install --no-index --find-links wheels "wheels/swarmarium-1.0.0-py3-none-any.whl[peer,mcp]"
+```
+
+Run the command with the participant environment's Python. If installing from the verified checkout instead, use `python -m pip install ".[peer,mcp]"`. Pairing and protected CLI use require `peer` even without MCP. Legacy plaintext worker files can use MCP with just the `mcp` extra. After [owner approval](peer-onboarding.md#verify-approve-or-decline), follow the [worker-only environment and pickup checks](native-codex.md#configure-native-pickup).
+
+Find the companion skill at `share/swarmarium/skills/swarmarium` under the virtual environment. Pin the actual wheel digest because development builds can share a package version.
 
 ## Initialize a project and start the authority
 
