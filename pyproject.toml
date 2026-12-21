@@ -11,6 +11,7 @@ requires-python = ">=3.11"
 dependencies = []
 
 [project.optional-dependencies]
+personal = ["Flask>=3.1,<4", "argon2-cffi>=23.1", "cryptography>=44"]
 peer = ["cryptography>=44"]
 mcp = ["mcp>=1.30,<2"]
 activation = ["websockets>=11,<15"]
