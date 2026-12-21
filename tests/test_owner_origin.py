@@ -4,7 +4,7 @@ import http.client
 import os
 import sys
 import time
-from threading import Thread
+from threading import Event, Thread
 from uuid import uuid4
 
 import pytest
@@ -353,11 +353,23 @@ def test_waitress_real_loopback_and_jwks(edge, monkeypatch, caplog):
         }
 
     monkeypatch.setattr(jwt.PyJWKClient, "fetch_data", offline)
+    token = edge.token()
     listener = origin.server(origin.application(edge.path, edge.path.parent.parent), 0)
     assert listener.socket.getsockname()[0] == "127.0.0.1"
-    t = Thread(target=listener.run)
+    stop = Event()
+
+    def serve():
+        # Let select return before the test closes any listener descriptors.
+        while not stop.is_set():
+            listener.asyncore.loop(
+                timeout=0.1,
+                map=listener._map,
+                use_poll=listener.adj.asyncore_use_poll,
+                count=1,
+            )
+
+    t = Thread(target=serve)
     t.start()
-    token = edge.token()
     try:
         for host, signed, status in [
             (origin.HOST, False, 403),
@@ -382,8 +394,13 @@ def test_waitress_real_loopback_and_jwks(edge, monkeypatch, caplog):
             finally:
                 conn.close()
     finally:
-        listener.task_dispatcher.shutdown()
-        listener.close()
+        stop.set()
         t.join(5)
-    assert not t.is_alive()
+        assert not t.is_alive()
+        listener.close()
+        listener.task_dispatcher.shutdown()
+        # The loop can stop before it observes the last client's disconnect.
+        for channel in list(listener._map.values()):
+            channel.close()
+        assert not listener._map
     assert token not in caplog.text and edge.identity.email not in caplog.text
