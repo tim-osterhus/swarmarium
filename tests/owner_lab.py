@@ -5,6 +5,7 @@ import secrets
 import sys
 import tempfile
 import time
+from dataclasses import replace
 from pathlib import Path
 from threading import Thread
 from uuid import uuid4
@@ -20,7 +21,7 @@ from tests.personal_lab import Quiet, send, tls
 
 
 class Edge:
-    def __init__(self, root):
+    def __init__(self, root, extended=False):
         self.path = root / "new" / "owner.sqlite"
         self.identity = Identity(
             "https://synthetic.cloudflareaccess.com",
@@ -41,6 +42,13 @@ class Edge:
         )
         self.mode = "valid"
         self.visits = 0
+        self.extended = extended
+        self.reviewer = replace(
+            self.identity, subject=str(uuid4()), email="reviewer@example.invalid"
+        )
+        self.other = replace(
+            self.identity, subject=str(uuid4()), email="unrelated@example.invalid"
+        )
 
     def get_signing_key(self, kid):
         if self.mode == "outage":
@@ -63,10 +71,17 @@ class Edge:
             exp=now + 1800,
         )
 
-    def token(self):
+    def token(self, identity=None):
         if self.mode == "missing":
             return ""
         data = self.claims()
+        if identity:
+            data.update(
+                sub=identity.subject,
+                email=identity.email,
+                iss=identity.issuer,
+                aud=[identity.audience],
+            )
         if self.mode == "wrong-email":
             data["email"] = "other@example.invalid"
         elif self.mode == "wrong-subject":
@@ -77,12 +92,17 @@ class Edge:
             data, self.key, algorithm="RS256", headers={"kid": "synthetic"}
         )
 
-    def wrap(self, origin, assets):
+    def wrap(self, origins, assets):
         app = application(self.path, assets, keys=self)
+        identities = {
+            url[8:]: getattr(self, role, None) for role, url in origins.items()
+        }
 
         def edge(env, start):
+            host = env.get("HTTP_HOST")
+            origin = "https://" + str(host)
             if (
-                env.get("HTTP_HOST") != origin[8:]
+                host not in identities
                 or env.get("REMOTE_ADDR") != "127.0.0.1"
                 or env.get("HTTP_ORIGIN", origin) != origin
                 or env.get("HTTP_SEC_FETCH_SITE", "none") not in {"none", "same-origin"}
@@ -96,7 +116,7 @@ class Edge:
             env["HTTP_HOST"] = HOST
             if "HTTP_ORIGIN" in env:
                 env["HTTP_ORIGIN"] = ORIGIN
-            env["HTTP_CF_ACCESS_JWT_ASSERTION"] = self.token()
+            env["HTTP_CF_ACCESS_JWT_ASSERTION"] = self.token(identities[host])
             return app(env, start)
 
         return edge
@@ -131,6 +151,36 @@ class Edge:
             )
         elif op == "remove":
             administer(self.path, op, dict(locator=cmd["locator"]))
+        elif op == "seed" and self.extended:
+            assert not administer(self.path, "status", {})["locators"]
+            for k, brief in zip(
+                "abc",
+                (
+                    "Return Home after reopening the fictional basket.",
+                    "Sibling blue lantern",
+                    "Unrelated winter orchard",
+                ),
+            ):
+                item = dict(
+                    project="Glass Orchard" if k != "c" else "Winter Meadow",
+                    brief=brief,
+                    criterion="Does the Home view retain the selection?",
+                )
+                data[k] = administer(self.path, "add", item)["locator"]
+        elif op == "stage" and self.extended:
+            data = administer(
+                self.path,
+                "review-stage",
+                dict(
+                    identity=vars(self.reviewer),
+                    locator=cmd["locator"],
+                    seconds=cmd["seconds"],
+                ),
+            )
+        elif op in ("allow", "suspend", "revoke") and self.extended:
+            mapping = administer(self.path, "review-status", {})["mapping"]
+            action = "enable" if op == "allow" else op
+            administer(self.path, "review-" + action, dict(locator=mapping["locator"]))
         elif op == "inspect":
             status = administer(self.path, "status", {})
             data = dict(
@@ -138,15 +188,27 @@ class Edge:
                 assignments=len(status["locators"]),
                 access_logout=self.visits,
             )
+            if self.extended:
+                data["reviewing"] = administer(self.path, "review-status", {})["active"]
+                with transaction(self.path) as db:
+                    data["replies"] = db.execute(
+                        "SELECT count(feedback) FROM review"
+                    ).fetchone()[0]
+                    data["reviewer_sessions"] = db.execute(
+                        "SELECT count(*) FROM sessions WHERE owner LIKE 'review:%' AND expires>?",
+                        (time.time_ns() // 1000000,),
+                    ).fetchone()[0]
+                    data["sessions"] += data["reviewer_sessions"]
         else:
             raise ValueError
         return dict(ok=True, **data)
 
 
-def run(root, assets):
-    lab = Edge(root)
-    host = "owner-" + secrets.token_hex(10) + ".localhost"
-    context, pin = tls(root, host)
+def run(root, assets, extended=False):
+    lab = Edge(root, extended)
+    roles = ("origin", "reviewer", "other") if extended else ("origin",)
+    hosts = {role: "owner-" + secrets.token_hex(10) + ".localhost" for role in roles}
+    context, pin = tls(root, hosts["origin"])
     port = 0
     while True:
         first = not port
@@ -159,12 +221,12 @@ def run(root, assets):
             ssl_context=context,
         ) as listener:
             port = listener.server_port
-            origin = f"https://{host}:{port}"
-            listener.app = lab.wrap(origin, assets)
+            origins = {role: f"https://{host}:{port}" for role, host in hosts.items()}
+            listener.app = lab.wrap(origins, assets)
             thread = Thread(target=listener.serve_forever, args=(0.05,))
             thread.start()
             try:
-                send(dict(origin=origin, spki=pin) if first else dict(ok=True))
+                send(dict(**origins, spki=pin) if first else dict(ok=True))
                 for line in sys.stdin:
                     cmd = json.loads(line)
                     if cmd["op"] == "stop":
@@ -180,8 +242,14 @@ def run(root, assets):
 
 
 if __name__ == "__main__":
-    if not __debug__ or sys.stdin.isatty() or sys.stdout.isatty() or len(sys.argv) != 2:
+    if (
+        not __debug__
+        or sys.stdin.isatty()
+        or sys.stdout.isatty()
+        or len(sys.argv) < 2
+        or sys.argv[2:] not in ([], ["reviewer"])
+    ):
         raise SystemExit("Requires private parent pipes and an asset directory")
     with tempfile.TemporaryDirectory(prefix="owner-lab-") as folder:
-        run(Path(folder), Path(sys.argv[1]))
+        run(Path(folder), Path(sys.argv[1]), len(sys.argv) == 3)
     send(dict(ok=True, removed=not Path(folder).exists()))

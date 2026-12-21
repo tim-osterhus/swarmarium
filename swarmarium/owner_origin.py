@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import sys
+from functools import lru_cache
 from importlib.resources import files
 from pathlib import Path
 
@@ -14,6 +15,7 @@ from werkzeug.wrappers import Request, Response
 
 from .owner_store import (
     Identity,
+    active_review,
     administer,
     initialize,
     now_ms,
@@ -90,23 +92,38 @@ def reply(status, state):
     return Response(json.dumps(dict(state=state)), status, mimetype="application/json")
 
 
-def api(req, db, account, deadline):
+def api(req, db, account, deadline, review):
     if (
         req.headers.get("Origin") != ORIGIN
         or req.mimetype != "application/json"
         or req.headers.get("Sec-Fetch-Site", "same-origin") != "same-origin"
         or len(req.cookies.getlist(COOKIE)) > 1
-        or not 0 < (req.content_length or 0) <= 1024
+        or not 0 < (req.content_length or 0) <= 8192
     ):
         return reply(403, "refused")
     op = req.path.removeprefix("/owner/v1/")
-    if op not in ("start", "session", "view", "logout"):
+    if op not in ("start", "session", "view", "logout", "respond"):
         return reply(404, "unavailable")
     try:
         data = json.loads(req.get_data().decode(), object_pairs_hook=unique)
+        json.dumps(data, ensure_ascii=False, allow_nan=False).encode()
     except (ValueError, RecursionError):
         return reply(400, "invalid")
-    if data != {} and not (
+    if op == "respond":
+        if not (
+            isinstance(data, dict)
+            and set(data) == {"locator", "version", "action", "text"}
+            and isinstance(data["locator"], str)
+            and re.fullmatch("[a-f0-9]{32}", data["locator"])
+            and type(data["version"]) is int
+            and data["version"] > 0
+            and isinstance(data["action"], str)
+            and isinstance(data["text"], str)
+            and data["text"].strip()
+            and len(data["text"]) <= 500
+        ):
+            return reply(400, "invalid")
+    elif data != {} and not (
         op == "view"
         and isinstance(data, dict)
         and set(data) == {"locator"}
@@ -118,10 +135,11 @@ def api(req, db, account, deadline):
         db,
         account,
         op,
-        data.get("locator"),
+        data,
         req.cookies.get(COOKIE, ""),
         req.headers.get("X-Personal-Binding", ""),
         deadline,
+        review,
     )
     response = Response(json.dumps(body), status, mimetype="application/json")
     if changed is not None:
@@ -140,10 +158,17 @@ def api(req, db, account, deadline):
 def application(path, assets, *, keys=None):
     with transaction(path) as db:
         identity, account, _ = owner(db)
-    if keys is None:
-        keys = jwt.PyJWKClient(
-            identity.issuer + "/cdn-cgi/access/certs", timeout=4, lifespan=300
+
+    @lru_cache(maxsize=2)
+    def keyset(issuer):
+        return (
+            keys
+            if keys is not None
+            else jwt.PyJWKClient(
+                issuer + "/cdn-cgi/access/certs", timeout=4, lifespan=300
+            )
         )
+
     files = {
         "/" if name == "index.html" else "/" + name: (
             (assets / name).read_bytes(),
@@ -160,25 +185,37 @@ def application(path, assets, *, keys=None):
             or "Authorization" in req.headers
         ):
             return reply(403, "refused")
-        try:
-            deadline = authenticate(
-                identity, keys, req.headers.get("Cf-Access-Jwt-Assertion", "")
-            )
-        except jwt.PyJWKClientConnectionError:
-            return reply(503, "disconnected")
-        except (jwt.PyJWTError, ValueError, TypeError, OverflowError):
-            return reply(403, "refused")
-        if deadline is None:
+        with transaction(path) as db:
+            if owner(db) != (identity, account, 1):
+                return reply(403, "refused")
+            candidate = active_review(db, account)
+        # Only operator-pinned identities supply issuers. Never follow a claim URL.
+        token = req.headers.get("Cf-Access-Jwt-Assertion", "")
+        for review in [None, candidate] if candidate else [None]:
+            target = review.identity if review else identity
+            try:
+                deadline = authenticate(target, keyset(target.issuer), token)
+            except jwt.PyJWKClientConnectionError:
+                return reply(503, "disconnected")
+            except (jwt.PyJWTError, ValueError, TypeError, OverflowError):
+                continue
+            if deadline is not None:
+                break
+        else:
             return reply(403, "refused")
         # Network I/O is complete. Disabling, deleting and serving serialize here.
         with transaction(path) as db:
+            if review:
+                if active_review(db, account) != review:
+                    return reply(403, "refused")
+                deadline = min(deadline, review.expires)
             if owner(db) != (identity, account, 1) or deadline <= now_ms():
                 return reply(403, "refused")
             if req.method in ("GET", "HEAD") and req.path in files:
                 content, mime = files[req.path]
                 return Response(content, mimetype=mime)
             if req.method == "POST" and req.path.startswith("/owner/v1/"):
-                return api(req, db, account, deadline)
+                return api(req, db, account, deadline, review)
             return reply(404, "unavailable")
 
     @Request.application
@@ -211,7 +248,7 @@ def server(app, port=PORT):
         host="127.0.0.1",
         port=port,
         threads=4,
-        max_request_body_size=1024,
+        max_request_body_size=8192,
         max_request_header_size=32768,
         expose_tracebacks=False,
         clear_untrusted_proxy_headers=True,
@@ -229,7 +266,21 @@ def main():
     parser.add_argument("state", type=Path)
     parser.add_argument(
         "action",
-        choices=("init", "enable", "disable", "status", "add", "remove", "serve"),
+        choices=(
+            "init",
+            "enable",
+            "disable",
+            "status",
+            "add",
+            "remove",
+            "serve",
+            "upgrade",
+            "review-stage",
+            "review-status",
+            "review-enable",
+            "review-suspend",
+            "review-revoke",
+        ),
     )
     args = parser.parse_args()
     root = args.state
@@ -242,7 +293,15 @@ def main():
         server(application(path, assets)).run()
         return
     data = {}
-    if args.action in ("init", "add", "remove"):
+    if args.action in (
+        "init",
+        "add",
+        "remove",
+        "review-stage",
+        "review-enable",
+        "review-suspend",
+        "review-revoke",
+    ):
         raw = sys.stdin.buffer.read(16385)
         if len(raw) > 16384:
             raise ValueError

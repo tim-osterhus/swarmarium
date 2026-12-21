@@ -162,7 +162,7 @@ def test_renewal_rotation_expiry_disable_and_worker_separation(edge):
         assert {
             r[0]
             for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
-        } == {"owner", "sessions", "assignments", "audit"}
+        } == {"owner", "sessions", "assignments", "audit", "review"}
         assert [r[0] for r in db.execute("SELECT event FROM audit")] == [
             "init",
             "enable",
