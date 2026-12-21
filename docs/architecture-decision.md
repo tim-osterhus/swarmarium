@@ -98,6 +98,8 @@ Step 2.5 stores small immutable selections inside the project database, atomical
 
 The [Step 3 pilot](owner-setup.md) adds owner provisioning for a new SQLite project. The operating system account controls the authority directory and assigns local member labels. A single-use invitation authorizes one device and one scoped worker. Only the device can rotate that worker's credential. Separate operating system accounts or equivalent isolation are needed when processes must be kept apart. A local member label alone cannot establish independent ownership. Pickup reads unacknowledged messages and leaves observation and acknowledgment to the recipient. Harness wake and cross-installation trust remain separate work.
 
+The [session directory](harnesses.md) records a short-lived declaration by the enrolled worker. The authority supplies its local membership and device identifiers. The owner selects capability labels and capacity to offer. Readers must verify those claims before relying on them. A session can neither widen grants nor substitute for consent or a work lease. No profile is a shared model balance. Pull is the tested delivery baseline. A local Codex hook can add a generic pickup hint without granting permission or consuming the message.
+
 Swarmarium owns the versioned coordination contract. Use COORD-Harness as a transactional reference and Concord Cloud as an optional comparison for cross-owner workflows. An installation must work independently of either service. See the [evidence matrix](evidence-matrix.md).
 
 ## Coordination contract

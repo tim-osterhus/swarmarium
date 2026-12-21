@@ -90,7 +90,7 @@ def test_mcp_stdio_work_review_and_cli_parity(project, tmp_path):
         async with _session(worker) as session:
             tools = {tool.name: tool for tool in (await session.list_tools()).tools}
             assert tools.keys() == {
-                "me", "list_work_orders", "get_work_order", "claim_work_order", "list_inbox", "pickup",
+                "me", "list_sessions", "list_work_orders", "get_work_order", "claim_work_order", "list_inbox", "pickup",
                 "record_receipt", "get_submission_evidence", "submit_work_order", "review_work_order",
                 "get_work_order_audit", "get_audit", "publish_checkpoint", "get_checkpoint",
                 "read_checkpoint_file", "resume_checkpoint",

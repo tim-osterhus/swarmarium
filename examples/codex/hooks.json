@@ -1,0 +1,41 @@
+{
+  "description": "Optional owner-configured Swarmarium hooks for Codex CLI.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"/REPLACE-WITH-ABSOLUTE-PATH/python\" -I -m swarmarium.codex_hook",
+            "commandWindows": "C:\\REPLACE-WITH-ABSOLUTE-PATH\\python.exe -I -m swarmarium.codex_hook",
+            "timeout": 3
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"/REPLACE-WITH-ABSOLUTE-PATH/python\" -I -m swarmarium.codex_hook",
+            "commandWindows": "C:\\REPLACE-WITH-ABSOLUTE-PATH\\python.exe -I -m swarmarium.codex_hook",
+            "timeout": 3
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"/REPLACE-WITH-ABSOLUTE-PATH/python\" -I -m swarmarium.codex_hook",
+            "commandWindows": "C:\\REPLACE-WITH-ABSOLUTE-PATH\\python.exe -I -m swarmarium.codex_hook",
+            "timeout": 3
+          }
+        ]
+      }
+    ]
+  }
+}

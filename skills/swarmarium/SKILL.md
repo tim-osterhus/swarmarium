@@ -9,6 +9,8 @@ Use the owner's configured project and identity. Keep tokens, private balances a
 
 ## Find work
 
+On an enrolled project, use `list_sessions` to find recent, owner-declared capabilities. Verify the exact toolchain and eligibility before assigning work. A profile can expire and cannot grant access or prove that a worker is idle. Publish only from the owner-configured adapter. A pickup notice is a hint. Pull the inbox before acting and record a receipt only after inspecting the actual message.
+
 Use `me`, `list_work_orders`, `get_work_order` and `get_work_order_audit`. Check the objective, acceptance criteria and current state. A lease is exclusive. Never assume a stale status note or an old receipt still grants ownership. If a provider is unavailable, use only an explicitly allowed fallback with available capacity. If none is available, record the blocker and stop.
 
 ## Resume safely

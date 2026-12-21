@@ -11,9 +11,11 @@ import os
 from pathlib import Path
 import re
 import secrets
+import ssl
 import sys
 from typing import Any, NoReturn, Sequence
 
+from swarmarium.capabilities import load_profile
 from swarmarium.client import SwarmariumAPIError, SwarmariumClient, token_from_env
 from swarmarium.enrollment_cli import (
     EnrollmentFileError,
@@ -264,10 +266,12 @@ def build_parser() -> _JsonArgumentParser:
     # serve
     p_serve = subparsers.add_parser(
         "serve",
-        help="Run the Swarmarium HTTP v1 localhost server.",
+        help="Run the Swarmarium HTTP v1 server.",
     )
     _add_dsn_flags(p_serve)
     p_serve.add_argument("--home", type=Path, help="Private authority directory for a managed SQLite project.")
+    p_serve.add_argument("--tls-cert", type=Path, help="Server certificate chain in PEM format for --home.")
+    p_serve.add_argument("--tls-key", type=Path, help="Current-user-only PEM private key for --home.")
     p_serve.add_argument(
         "--host",
         default=DEFAULT_HOST,
@@ -305,6 +309,14 @@ def build_parser() -> _JsonArgumentParser:
         parents=[api_parent],
         help="Show authenticated actor identity and permissions (GET /v1/me).",
     )
+
+    subparsers.add_parser("connect", parents=[api_parent], help="Diagnose access to the configured gateway.")
+    subparsers.add_parser("sessions", parents=[api_parent], help="List recent project session capabilities.")
+    announce = subparsers.add_parser("announce", parents=[api_parent], help="Publish an owner-selected profile.")
+    announce.add_argument("--profile", type=Path, required=True)
+    announce.add_argument("--session-id", help="Refresh this public ID. Omit for a new session.")
+    withdraw = subparsers.add_parser("withdraw", parents=[api_parent], help="Withdraw your current session.")
+    withdraw.add_argument("--session-id", required=True)
 
     pickup = subparsers.add_parser(
         "pickup", parents=[api_parent], help="Find unacknowledged messages on startup or reconnect."
@@ -680,16 +692,41 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     if args.port < 0 or args.port > 65535:
         raise _CLIUsageError("CLI_USAGE_ERROR", "--port must be between 0 and 65535", exit_code=2)
     host = args.host
+    tls_context = None
+    if (args.tls_cert is None) != (args.tls_key is None):
+        raise _CLIUsageError("CLI_USAGE_ERROR", "--tls-cert and --tls-key must be supplied together")
+    if args.tls_cert is not None and args.home is None:
+        raise _CLIUsageError("CLI_USAGE_ERROR", "--tls-cert and --tls-key require --home")
     if args.home is not None:
         if getattr(args, "dsn", _UNSET) is not _UNSET or args.seed_test_actors:
             raise _CLIUsageError("CLI_USAGE_ERROR", "--home cannot be combined with --dsn or --seed-test-actors")
         if host == "localhost":
             host = DEFAULT_HOST
         try:
-            if not ipaddress.IPv4Address(host).is_loopback:
-                raise ValueError
+            address = ipaddress.IPv4Address(host)
         except ValueError:
-            raise _CLIUsageError("CLI_USAGE_ERROR", "--home requires an IPv4 loopback bind address") from None
+            raise _CLIUsageError(
+                "CLI_USAGE_ERROR", "--home requires an explicit IPv4 bind address or localhost",
+            ) from None
+        if not address.is_loopback:
+            private_ranges = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+            if not any(address in ipaddress.IPv4Network(cidr) for cidr in private_ranges):
+                raise _CLIUsageError(
+                    "CLI_USAGE_ERROR", "--home requires an IPv4 loopback or RFC 1918 private bind address",
+                )
+            if args.tls_cert is None:
+                raise _CLIUsageError("CLI_USAGE_ERROR", "A private network bind requires --tls-cert and --tls-key")
+        if args.tls_cert is not None:
+            try:
+                require_private(args.tls_key)
+            except EnrollmentFileError:
+                raise EnrollmentFileError("The TLS key must be a regular current-user-only file") from None
+            tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            try:
+                # An encrypted PEM key must fail without prompting on startup.
+                tls_context.load_cert_chain(args.tls_cert, args.tls_key, password=lambda: "")
+            except (OSError, ValueError):
+                raise _CLIUsageError("CLI_USAGE_ERROR", "Could not load the TLS certificate and private key") from None
         store = SqliteStore(_managed_db_path(args.home))
     else:
         store = open_store(_resolve_dsn(args))
@@ -712,6 +749,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
             host=host,
             port=args.port,
             quiet=bool(args.quiet),
+            tls_context=tls_context,
         )
 
         def _on_ready(srv: Any) -> None:
@@ -778,6 +816,14 @@ def _run_command(args: argparse.Namespace) -> int:
     if cmd in ("pair", "renew"):
         return _cmd_enroll(args)
 
+    if cmd == "connect":
+        try:
+            result = _resolve_client(args).connection_status()
+        except _CLIUsageError:
+            result = {"state": "configuration_error", "action": "Check URL, trust bundle and worker credential settings."}
+        _emit_stdout_json(result)
+        return 0 if result["state"] == "connected" else 1
+
     client = _resolve_client(args)
 
     if cmd == "health":
@@ -786,6 +832,20 @@ def _run_command(args: argparse.Namespace) -> int:
 
     if cmd == "me":
         _emit_stdout_json(client.me())
+        return 0
+
+    if cmd == "sessions":
+        _emit_stdout_json(client.list_sessions())
+        return 0
+
+    if cmd == "announce":
+        profile = load_profile(args.profile)
+        session_id = args.session_id if args.session_id is not None else secrets.token_hex(16)
+        _emit_stdout_json(client.publish_session(session_id, profile))
+        return 0
+
+    if cmd == "withdraw":
+        _emit_stdout_json(client.withdraw_session(args.session_id))
         return 0
 
     if cmd == "pickup":

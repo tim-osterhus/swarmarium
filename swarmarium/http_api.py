@@ -6,6 +6,7 @@ import json
 import re
 import signal
 import socket
+import ssl
 import sys
 import threading
 import time
@@ -516,6 +517,28 @@ class SwarmariumRequestHandler(BaseHTTPRequestHandler):
                 return 201, store.pair_device(credential, **body)
             return 200, store.renew_agent(credential, **body)
 
+        if segments in (["v1", "sessions"], ["v1", "sessions", "withdraw"]):
+            if not isinstance(store, SqliteStore):
+                raise _FramingError(404, "NOT_FOUND", "Route not found")
+            withdraw = segments[-1] == "withdraw"
+            self._require_method(method, ("POST",) if withdraw else ("GET", "POST"))
+            token = self._extract_bearer_token()
+            if query or self.headers.get_all("Idempotency-Key") is not None:
+                raise _FramingError(400, "BAD_REQUEST", "Unexpected session parameters")
+            if method == "GET":
+                return 200, store.list_sessions(token)
+            try:
+                body = self._read_json_object_body()
+            except _FramingError as exc:
+                raise _FramingError(exc.status_code, exc.code, "Invalid session request",
+                                    drain_before_close=exc.drain_before_close) from None
+            fields = {"session_id"} if withdraw else {"session_id", "capabilities"}
+            if set(body) != fields:
+                raise _FramingError(400, "BAD_REQUEST", "Invalid session fields")
+            if withdraw:
+                return 200, store.withdraw_session(token, body["session_id"])
+            return 200, store.publish_session(token, body["session_id"], body["capabilities"])
+
         # GET /v1/me
         if segments == ["v1", "me"]:
             self._require_method(method, ("GET",))
@@ -772,10 +795,24 @@ class SwarmariumHTTPServer(ThreadingHTTPServer):
         store: AuthorityStore,
         *,
         quiet: bool = False,
+        tls_context: ssl.SSLContext | None = None,
     ) -> None:
         self.store = store
         self.quiet = quiet
+        self.tls_context = tls_context
         super().__init__(server_address, SwarmariumRequestHandler)
+
+    def process_request_thread(self, request: socket.socket, client_address: tuple[str, int]) -> None:
+        if self.tls_context is not None:
+            # An incomplete handshake must not stall the listener or a worker indefinitely.
+            try:
+                request.settimeout(5.0)
+                request = self.tls_context.wrap_socket(request, server_side=True)
+                request.settimeout(None)
+            except OSError:
+                self.shutdown_request(request)
+                return
+        super().process_request_thread(request, client_address)
 
     @property
     def bound_host(self) -> str:
@@ -790,7 +827,8 @@ class SwarmariumHTTPServer(ThreadingHTTPServer):
         host = self.bound_host
         if ":" in host and not host.startswith("["):
             host = f"[{host}]"
-        return f"http://{host}:{self.bound_port}"
+        scheme = "https" if self.tls_context is not None else "http"
+        return f"{scheme}://{host}:{self.bound_port}"
 
 
 def create_server(
@@ -799,9 +837,10 @@ def create_server(
     port: int = DEFAULT_PORT,
     *,
     quiet: bool = False,
+    tls_context: ssl.SSLContext | None = None,
 ) -> SwarmariumHTTPServer:
     """Create and bind a SwarmariumHTTPServer (supports port=0 for ephemeral port)."""
-    return SwarmariumHTTPServer((host, port), store, quiet=quiet)
+    return SwarmariumHTTPServer((host, port), store, quiet=quiet, tls_context=tls_context)
 
 
 def serve_until_stopped(

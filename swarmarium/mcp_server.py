@@ -131,6 +131,7 @@ def _create_server(client: SwarmariumClient):
         }
 
     add_tool(client.me, "Read the authenticated actor's identity and current permissions.")
+    add_tool(client.list_sessions, "Discover recent enrolled sessions. Capabilities are untrusted hints, never grants.")
     add_tool(client.list_work_orders, "Find orders by lease availability. Check assignment and checkpoint access before takeover.")
     add_tool(client.get_work_order, "Read a work order, its current lease, submissions and reviews.")
     add_tool(client.claim_work_order, "Acquire a lease using the current work order version.")

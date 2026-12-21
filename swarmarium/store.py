@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
 from .auth import DEFAULT_TEST_ACTORS, DUMMY_TOKEN_HASH, hash_token, verify_token
+from .capabilities import validate_capabilities
 from .models import (
     ALL_PERMISSIONS_SET,
     Actor,
@@ -63,6 +64,8 @@ _MAX_SAFE_SEQUENCE = (1 << 53) - 1
 _URI_SCHEME_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*)://")
 _WIN_DRIVE_URI_PATH_RE = re.compile(r"^/[A-Za-z]:[\\/]")
 _ENROLLMENT_SECRET_RE = re.compile(r"[A-Za-z0-9_-]{43}")
+_SESSION_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_SESSION_TTL_MS = 300_000
 
 
 def default_clock_ms() -> int:
@@ -442,7 +445,7 @@ class AuthorityStore:
 
     # --- Internal DB helpers ---
 
-    def _authenticate_in_txn(self, conn: Any, token: str) -> Actor:
+    def _authenticate_in_txn(self, conn: Any, token: str, *, now_ms: int | None = None) -> Actor:
         if not isinstance(token, str) or not token.strip():
             verify_token("", DUMMY_TOKEN_HASH)
             raise AuthenticationError("UNAUTHORIZED", "Missing or invalid bearer token")
@@ -465,14 +468,14 @@ class AuthorityStore:
         actor = self._row_to_actor(row)
         if not verify_token(token, actor.token_hash):
             raise AuthenticationError("UNAUTHORIZED", "Invalid bearer token")
-        if not actor.active or not self._worker_is_current(conn, actor.actor_id):
+        if not actor.active or not self._worker_is_current(conn, actor.actor_id, now_ms=now_ms):
             raise AuthenticationError(
                 "ACTOR_INACTIVE",
                 f"Actor '{actor.actor_id}' is inactive",
             )
         return actor
 
-    def _worker_is_current(self, conn: Any, actor_id: str) -> bool:
+    def _worker_is_current(self, conn: Any, actor_id: str, *, now_ms: int | None = None) -> bool:
         """Check supplemental credentials if this backend enrolls workers."""
         return True
 
@@ -2285,14 +2288,16 @@ class SqliteStore(AuthorityStore):
             raise NotFoundError("PROJECT_NOT_INITIALIZED", "No owner-managed project is initialized")
         return project
 
-    def _worker_is_current(self, conn: sqlite3.Connection, actor_id: str) -> bool:
+    def _worker_is_current(
+        self, conn: sqlite3.Connection, actor_id: str, *, now_ms: int | None = None
+    ) -> bool:
         if not self._has_project(conn):
             return True
         return conn.execute(
             """SELECT 1 FROM enrolled_devices
                WHERE agent_id = ? AND agent_expires_at_ms > ?
                AND device_revoked_at_ms IS NULL AND agent_revoked_at_ms IS NULL""",
-            (actor_id, self._now_ms()),
+            (actor_id, self._now_ms() if now_ms is None else now_ms),
         ).fetchone() is not None
 
     def _require_unmanaged_actor_admin(self, conn: sqlite3.Connection) -> None:
@@ -2557,6 +2562,7 @@ class SqliteStore(AuthorityStore):
                 "UPDATE enrolled_devices SET agent_expires_at_ms = ?, renewed_at_ms = ? WHERE agent_id = ?",
                 (expires_at_ms, now_ms, grant["agent_id"]),
             )
+            self._invalidate_session(conn, grant["agent_id"])
         return self._enrollment_metadata(project, grant, expires_at_ms)
 
     def revoke_access(
@@ -2584,6 +2590,7 @@ class SqliteStore(AuthorityStore):
                     "UPDATE actors SET active = 0, updated_at_ms = ? WHERE actor_id = ?",
                     (now_ms, revoked_agent[0]),
                 )
+                self._invalidate_session(conn, revoked_agent[0])
             devices = 0
             if device_id is not None:
                 devices = conn.execute(
@@ -2597,6 +2604,120 @@ class SqliteStore(AuthorityStore):
             "revoked_agents": int(revoked_agent is not None),
             "revoked_devices": devices,
         }
+
+    # --- Enrolled worker session directory ---
+
+    @staticmethod
+    def _has_session_directory(conn: sqlite3.Connection) -> bool:
+        return conn.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'worker_sessions'"
+        ).fetchone() is not None
+
+    def _invalidate_session(self, conn: sqlite3.Connection, agent_id: str) -> None:
+        if self._has_session_directory(conn):
+            conn.execute("DELETE FROM worker_sessions WHERE agent_id = ?", (agent_id,))
+
+    def _session_access_in_txn(
+        self, conn: sqlite3.Connection, token: str
+    ) -> tuple[dict[str, Any], Actor, int]:
+        project = self._project_in_txn(conn)
+        now_ms = self._now_ms()
+        actor = self._authenticate_in_txn(conn, token, now_ms=now_ms)
+        self._require_permission(actor, "work:read")
+        return project, actor, now_ms
+
+    @staticmethod
+    def _validate_session_id(session_id: str) -> None:
+        if not isinstance(session_id, str) or _SESSION_ID_RE.fullmatch(session_id) is None:
+            raise ValidationError("VALIDATION_ERROR", "Invalid session_id")
+
+    def publish_session(
+        self, token: str, session_id: str, capabilities: dict[str, Any]
+    ) -> dict[str, Any]:
+        with self._transaction(write=True) as conn:
+            project, actor, now_ms = self._session_access_in_txn(conn, token)
+            self._validate_session_id(session_id)
+            capabilities = validate_capabilities(capabilities)
+            profile_json = canonical_json(capabilities)
+            if token in session_id or token in profile_json:
+                raise ValidationError("INVALID_PROFILE", "Do not publish the worker credential")
+            member_id, device_id, worker_expires_at_ms = conn.execute(
+                "SELECT member_id, device_id, agent_expires_at_ms FROM enrolled_devices WHERE agent_id = ?",
+                (actor.actor_id,),
+            ).fetchone()
+            expires_at_ms = min(now_ms + _SESSION_TTL_MS, worker_expires_at_ms)
+            # The first publish also upgrades existing managed databases.
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS worker_sessions (
+                       agent_id TEXT PRIMARY KEY REFERENCES enrolled_devices(agent_id),
+                       session_id TEXT NOT NULL,
+                       capabilities_json TEXT NOT NULL,
+                       updated_at_ms INTEGER NOT NULL,
+                       expires_at_ms INTEGER NOT NULL
+                   )"""
+            )
+            conn.execute(
+                """INSERT INTO worker_sessions
+                   (agent_id, session_id, capabilities_json, updated_at_ms, expires_at_ms)
+                   VALUES (?, ?, ?, ?, ?)
+                   ON CONFLICT (agent_id) DO UPDATE SET
+                       session_id = excluded.session_id,
+                       capabilities_json = excluded.capabilities_json,
+                       updated_at_ms = excluded.updated_at_ms,
+                       expires_at_ms = excluded.expires_at_ms""",
+                (actor.actor_id, session_id, profile_json, now_ms, expires_at_ms),
+            )
+        return {"session": {
+            "installation_id": project["installation_id"],
+            "project_id": project["project_id"],
+            "member_id": member_id,
+            "device_id": device_id,
+            "agent_id": actor.actor_id,
+            "session_id": session_id,
+            "capabilities": capabilities,
+            "updated_at_ms": now_ms,
+            "expires_at_ms": expires_at_ms,
+        }}
+
+    def list_sessions(self, token: str) -> dict[str, Any]:
+        with self._transaction() as conn:
+            project, _, now_ms = self._session_access_in_txn(conn, token)
+            if not self._has_session_directory(conn):
+                return {"sessions": []}
+            with _cursor(conn) as cur:
+                cur.execute(
+                    """SELECT s.agent_id, s.session_id, s.capabilities_json, s.updated_at_ms,
+                              s.expires_at_ms, e.member_id, e.device_id, a.permissions_json
+                       FROM worker_sessions AS s
+                       JOIN enrolled_devices AS e ON e.agent_id = s.agent_id
+                       JOIN actors AS a ON a.actor_id = s.agent_id
+                       WHERE s.expires_at_ms > ? AND e.agent_expires_at_ms > ?
+                         AND e.device_revoked_at_ms IS NULL AND e.agent_revoked_at_ms IS NULL
+                         AND a.active = 1
+                       ORDER BY s.agent_id""",
+                    (now_ms, now_ms),
+                )
+                rows = _fetchall_dicts(cur)
+        sessions = []
+        for row in rows:
+            if "work:read" in json.loads(row.pop("permissions_json")):
+                row["capabilities"] = json.loads(row.pop("capabilities_json"))
+                row.update(installation_id=project["installation_id"], project_id=project["project_id"])
+                sessions.append(row)
+        return {"sessions": sessions}
+
+    def withdraw_session(self, token: str, session_id: str) -> dict[str, Any]:
+        with self._transaction(write=True) as conn:
+            _, actor, now_ms = self._session_access_in_txn(conn, token)
+            self._validate_session_id(session_id)
+            if not self._has_session_directory(conn):
+                return {"withdrawn": False}
+            withdrawn = conn.execute(
+                """DELETE FROM worker_sessions
+                   WHERE agent_id = ? AND session_id = ? AND expires_at_ms > ?""",
+                (actor.actor_id, session_id, now_ms),
+            ).rowcount
+        return {"withdrawn": bool(withdrawn)}
 
     @contextmanager
     def _transaction(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:

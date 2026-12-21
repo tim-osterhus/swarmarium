@@ -7,6 +7,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import ssl
 import time
 import urllib.error
 import urllib.parse
@@ -90,7 +91,18 @@ class SwarmariumClient:
         self.timeout = timeout
         host = (parsed.hostname or "").lower()
         self._private_transport = parsed.scheme == "https" or host in _LOOPBACK_HOSTS
-        handlers = [urllib.request.ProxyHandler({})] if host in _LOOPBACK_HOSTS else []
+        handlers: list[urllib.request.BaseHandler] = []
+        if host in _LOOPBACK_HOSTS:
+            handlers.append(urllib.request.ProxyHandler({}))
+        ca_file = os.environ.get("SWARMARIUM_CA_FILE")
+        if parsed.scheme == "https" and ca_file is not None:
+            if not ca_file:
+                raise ValueError("Could not load SWARMARIUM_CA_FILE")
+            try:
+                context = ssl.create_default_context(cafile=ca_file)
+            except (OSError, ValueError):
+                raise ValueError("Could not load SWARMARIUM_CA_FILE") from None
+            handlers.append(urllib.request.HTTPSHandler(context=context))
         self._opener = urllib.request.build_opener(_NoRedirect(), *handlers)
 
     def request(
@@ -242,6 +254,36 @@ class SwarmariumClient:
     def me(self) -> dict[str, Any]:
         _, body = self.request("GET", "/v1/me")
         return body
+
+    def connection_status(self) -> dict[str, str]:
+        """Classify an authenticated probe locally without echoing URLs or server text."""
+        try:
+            actor = self.me()
+        except SwarmariumAPIError as exc:
+            if exc.status_code in (401, 403):
+                return {"state": "access_denied", "action": "Check the worker grant and expiry with the owner."}
+            if exc.code == "INSECURE_TRANSPORT":
+                return {"state": "unsafe_route", "action": "Use an SSH loopback forward or verified HTTPS."}
+            if exc.status_code == 0:
+                return {"state": "unreachable", "action": "Check the gateway, tunnel and TLS trust settings."}
+        else:
+            if self.token and isinstance(actor.get("actor_id"), str) and actor["actor_id"]:
+                return {"state": "connected", "actor_id": actor["actor_id"]}
+        return {"state": "gateway_error", "action": "Check the gateway URL, API version and server health."}
+
+    def publish_session(self, session_id: str, capabilities: dict[str, Any]) -> dict[str, Any]:
+        _, result = self.request("POST", "/v1/sessions", body={
+            "session_id": session_id, "capabilities": capabilities,
+        })
+        return result
+
+    def withdraw_session(self, session_id: str) -> dict[str, Any]:
+        _, result = self.request("POST", "/v1/sessions/withdraw", body={"session_id": session_id})
+        return result
+
+    def list_sessions(self) -> dict[str, Any]:
+        _, result = self.request("GET", "/v1/sessions")
+        return result
 
     def list_inbox(
         self,

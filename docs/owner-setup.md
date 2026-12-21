@@ -31,7 +31,19 @@ python -m swarmarium init --home authority --owner alice --project site
 python -m swarmarium serve --home authority --port 8100
 ```
 
-The server binds to IPv4 loopback. It rejects a missing project, a legacy DSN override, public binding and test seeding. Local administration uses the private database directly. No public account or hosted service is involved. To stop, press Ctrl+C and wait for exit. Restart using the same home. Never run a second writable copy.
+By default the server binds to IPv4 loopback. It rejects a missing project, a legacy DSN override, public binding and test seeding. Local administration uses the private database directly. No public account or hosted service is involved. To stop, press Ctrl+C and wait for exit. Restart using the same home. Never run a second writable copy.
+
+## Optional private HTTPS
+
+For an owner-managed network, use an explicit RFC 1918 IPv4 interface and an operator-provided certificate chain and unencrypted PEM key. Keep the key readable only by the current user. Restrict network access to the intended peers. The gateway also accepts TLS on loopback. No public bind, DNS change or managed account is needed.
+
+```sh
+python -m swarmarium serve --home authority --host 192.168.1.5 --port 8100 --tls-cert /private/server-chain.pem --tls-key /private/server-key.pem
+```
+
+Choose a client HTTPS URL whose hostname or IP matches the certificate. Use the normal trust store or set `SWARMARIUM_CA_FILE` to the trusted private CA bundle before pairing, renewal, CLI use or MCP startup. Verify the owner and endpoint independently before passing an invitation. Both certificate and key flags are required together. Restart the gateway after replacement. This pilot has no public ingress or automated certificate provisioning.
+
+For an outbound-only client or an overlay address outside those private ranges, keep the loopback listener and use the SSH forward below. For a separate participant, supply a dedicated restricted route that cannot access the authority files or an owner's shell.
 
 ## Invite a worker
 
@@ -70,6 +82,8 @@ python -m swarmarium pull --available
 ```
 
 In PowerShell use `$env:SWARMARIUM_URL = 'http://127.0.0.1:18100'` and `$env:SWARMARIUM_TOKEN_FILE = (Resolve-Path -LiteralPath 'laptop/worker.token').Path`. The same environment works with `python -m swarmarium.mcp_server`.
+
+See the [session and harness guide](harnesses.md) for the authenticated connection check, capability directory, Codex hook configuration and independent-owner test.
 
 ## Reconnect, rotate or revoke
 
