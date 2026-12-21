@@ -30,17 +30,17 @@ The authority supplies installation, project, member, device and agent from enro
 
 The [command hook template](../examples/codex/hooks.json) and example profile also ship in the wheel under `share/swarmarium/examples/codex`. The hook uses the installed Python module. No API keys, provider calls, global configuration changes or background agents are part of installation.
 
-1. Use a dedicated local Codex workspace. Set `harness` to `codex-cli`, `delivery` to `next-turn` and the version to the output of `codex --version`. Verify the capability declarations. Configure the MCP server or CLI independently for reading messages.
+1. Use a dedicated local Codex workspace. Set `harness` to `codex-cli`, `delivery` to `next-turn` and the version to the output of `codex --version`. Verify the capability declarations. Configure [native MCP pickup](native-codex.md#configure-native-pickup) or the CLI independently for reading messages.
 2. Set `SWARMARIUM_URL`, `SWARMARIUM_TOKEN_FILE` and `SWARMARIUM_PROFILE` in the owner's launching environment. Both file paths must be absolute. Unset `SWARMARIUM_TOKEN`. Keep the installation database, device key and provider credentials outside the worker's reach.
 3. Inspect the template. Replace the Python placeholders with the absolute interpreter in the installed environment. Use a path without spaces for the Windows example. Merge only the desired entries into the workspace's `.codex/hooks.json`. Review and trust the commands locally using the [Codex hooks guide](https://learn.chatgpt.com/docs/hooks). The template is inert until installed and trusted.
-4. Start a session and check the directory from another paired client. Deliver one pending review. At the next owner-started turn, check for a fixed pickup notice. Confirm that observation and acknowledgment remain empty until the recipient inspects the work. Verify that acknowledgment removes the notice and session end withdraws the profile. Disable the adapter by removing its entries and environment settings.
+4. Start a session and check the directory from another paired client. Deliver one pending review. At the next owner-started turn, check whether the fixed pickup hint reaches the model input. Confirm that observation and acknowledgment remain empty until the recipient records them. Verify that acknowledgment suppresses new hints and session end withdraws the profile. Disable the adapter by removing its entries and environment settings.
 
 The hook uses a pseudonym derived from the URL, actor and local session identifier. A stable project URL is preferable. The hook publishes on session start and prompt submission. It reads the inbox and emits a generic hint when something is pending. It forwards no prompt text, transcript or message body. Session end attempts withdrawal. A failed hook can leave a short-lived entry. Pull manually if a notice is missing. Only configure this where automatic project reads are acceptable.
 
 | Delivery | Evidence required | Current qualification |
 | --- | --- | --- |
-| Pull | Read pending work after disconnect, verify the pin, acknowledge explicitly | Passed with installed clients |
-| Next turn | A real trusted harness event causes a visible notice on the next user turn | Installed hook passed against a live gateway with supplied events. Native invocation remains open |
+| Pull | Read pending work after disconnect, verify the pin, acknowledge explicitly | Passed with installed clients and three native Codex App Server processes |
+| Next turn | A trusted native hook adds the fixed hint to the next owner-started turn | Installed hook passed with supplied events. Native untrusted hooks were skipped. [Trusted invocation remains open](native-codex.md) |
 | Active steering | An active session consumes a mid-turn message with observable evidence | Unqualified. No steering signal is sent |
 | Idle wake | A stopped or idle harness resumes on an authorized event and reconciles delivery | Unqualified. No process is launched |
 
@@ -60,6 +60,12 @@ Run `python -m swarmarium connect` from a trusted local client. The probe uses a
 Authenticated `GET /v1/sessions` returns `{"sessions": [...]}`. Display the returned `updated_at_ms` and `expires_at_ms` as server timestamps. Treat all labels as untrusted plain text. Empty results mean no current advertisements. A legacy gateway may reject the directory operation even when connected. Clear cached project data on access denial. Never copy a worker token into a public site or diagnostic report.
 
 The owner adapter posts `session_id` and `capabilities` to `/v1/sessions` and posts only `session_id` to `/v1/sessions/withdraw`. IDs use 1–64 ASCII letters, digits, underscores or hyphens. MCP exposes `list_sessions` for discovery. It cannot edit the profile through a session tool.
+
+## Single-operator isolation rehearsal
+
+One operator may use two separate OS logins or devices, each with a private Codex home, its own local login if needed, a distinct Swarmarium member, device key and scoped worker. A second provider account is optional. Use a public-safe fixture and a restricted route. Leave one invitation unused, revoke it and verify refusal of a late pairing. Pair a fresh grant, deny a claim by the reviewer, reconnect after observation and revoke one device while the other still collects its completion. Keep provider credentials and any usage observations local to each account. Do not force an allowance interruption.
+
+This demonstrates isolation and revocation under one operator. Independent consent, custody and the ability to refuse work require a second operator. The [native test](native-codex.md) covers grant separation on one Windows host. Separate provider logins and per-account allowance accounting need their own evidence.
 
 ## Three-machine acceptance
 
