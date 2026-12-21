@@ -181,6 +181,10 @@ Validate the [restricted participant procedure](peer-onboarding.md) with disposa
 
 This candidate awaits independent defensive review. Fixture results cannot establish independent human control, permission to approach a participant, approval to change host policy or readiness for public onboarding. Keep later phases closed.
 
+### Before supervised participation
+
+Verify [personal sign-in and assignment permissions](personal-local.md) against isolated project homes and the [agreed Web contract](personal-api.md). Demonstrate two recipients with different assignments in one project, unrelated projects, forwarded links, expiry, removal, replay, reconnect, restart and cleanup. Require the integrated client evidence, independent review and explicit owner authorization before outreach, participant credentials, onboarding or Phase B participation. The synthetic exercise confers no release permission.
+
 ## Deliberately deferred
 
 Keep the execution harness replaceable. Defer a proprietary agent runtime, a visual workflow language, a dedicated graph database, a marketplace of fixed personas, direct EdubaWare integration and general application hosting. Start with authorized views of existing dependencies, blockers and evidence. Revisit larger additions when observed work exposes a gap. Local operation remains independent of public services.

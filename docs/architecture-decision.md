@@ -82,6 +82,8 @@ Use synthetic examples or separately reviewed recordings for demos. Give public 
 
 ## Identity, enrollment and consent
 
+The [private personal dashboard](personal-local.md) uses local human sign-in and assignment grants enforced at each SQLite home. A link selects a record only after authentication. Each home decides what the current person may read or send. Feedback and acknowledgment stay separate from worker and formal decision authority. Keep the self-hosted path available without an identity provider.
+
 1. **Human owner.** Initial setup creates the first owner locally. The owner administers project membership, grants, recovery and invitations. An operator can use the installation without registering it with a public service.
 2. **Device.** The owner pairs a device using a single-use code or invitation. Bind the device key to the owner and installation. Allow individual removal and invalidate dependent access when a device is revoked.
 3. **Agent.** Give each worker a stable identity distinct from its current harness session. The project authority issues and validates scoped, individually revocable credentials with short lifetimes where practical. Grant only the project, workstream and operations the worker needs. A grant to submit work confers no permission to approve it.
