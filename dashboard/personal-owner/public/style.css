@@ -39,7 +39,7 @@ button:hover,a:hover {background:#173740}
 .primary:hover {background:#a4ffe9}
 .primary::after {content:"";display:block;width:7px;height:7px;border-top:2px solid;border-right:2px solid;
   transform:rotate(45deg);margin-left:18px}
-button:focus-visible,a:focus-visible {outline:3px solid #ffcc7c;outline-offset:3px}
+button:focus-visible,a:focus-visible,textarea:focus-visible {outline:3px solid #ffcc7c;outline-offset:3px}
 .message,.detail {padding:clamp(28px,5vw,56px);max-width:740px;margin:auto}
 .message h1,.detail h1 {font-size:clamp(34px,4vw,48px)}
 .list {margin-top:36px;border-block-start:1px solid var(--line)}
@@ -51,6 +51,18 @@ button:focus-visible,a:focus-visible {outline:3px solid #ffcc7c;outline-offset:3
 .top {margin-bottom:28px;flex-wrap:wrap;border-bottom:1px solid var(--line);padding-bottom:16px}
 .top button {padding:0 6px;color:var(--mint);background:none;border:0}
 .detail p {margin-top:8px;white-space:pre-wrap;max-width:none}
+.top .tag {margin:0}
+.feedback {border-top:1px solid var(--line);margin-top:26px;padding-top:22px}
+.feedback label {font-size:20px;font-weight:580;letter-spacing:-.025em}
+.feedback p {font-size:15px}
+.feedback .warning {color:#ffcc7c;margin:0 0 16px}
+.feedback textarea {display:block;width:100%;margin:16px 0;resize:vertical;background:#030d11;
+  color:var(--ink);font:inherit;padding:12px;border:1px solid #55767d;border-radius:8px}
+.controls {display:flex;gap:12px;justify-content:space-between;align-items:center;flex-wrap:wrap}
+.controls button:disabled {cursor:default;background:#224246;color:#c0d2d5}
+main:has(.feedback) {padding-block:32px}
+.detail:has(.feedback) {padding:clamp(22px,4vw,36px)}
+.detail:has(.feedback) h2 {margin-top:20px}
 @media (max-width:760px) {
   .frame {width:91%}
   .bar {min-height:68px;gap:10px}

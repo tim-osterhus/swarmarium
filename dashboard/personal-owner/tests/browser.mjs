@@ -8,7 +8,8 @@ import {release} from 'node:os'
 import {setTimeout as wait} from 'node:timers/promises'
 import {validReply} from '../public/app.js'
 
-const [python,core,out] = process.argv.slice(2)
+const [python,core,out,suite] = process.argv.slice(2)
+const reviewing=suite==='reviewer'
 const check = ok => { if (!ok) throw Error('Check failed') }
 const axe = readFileSync('node_modules/axe-core/axe.min.js','utf8')
 const heading = (p,name)=>p.getByRole('heading',{name,exact:true}).waitFor()
@@ -41,7 +42,7 @@ async function run(width,height,touch) {
   const dir=join(out,String(width))
   mkdirSync(dir,{recursive:true})
   const report={width,height,touch,os:process.platform+' '+release(),cases:[],scans:[],cleanup:false}
-  const child=spawn(resolve(python),['-B','-m','tests.owner_lab',resolve('public')],
+  const child=spawn(resolve(python),['-B','-m','tests.owner_lab',resolve('public'),...(reviewing?['reviewer']:[])],
     {cwd:resolve(core),windowsHide:true,stdio:['pipe','pipe','ignore']})
   const closed=once(child,'close')
   const lines=createInterface({input:child.stdout})[Symbol.asyncIterator]()
@@ -55,12 +56,19 @@ async function run(width,height,touch) {
   const mode=value=>command('mode',{value})
   let browser,started=false
   try {
-    const {origin,spki}=await read()
+    const {origin,spki,reviewer,other:unrelated}=await read()
     started=true
-    check(/^https:\/\/owner-[0-9a-f]{20}\.localhost:\d+$/.test(origin) && /^[a-zA-Z0-9+/]{43}=$/.test(spki))
+    const origins=reviewing?[origin,reviewer,unrelated]:[origin]
+    check(origins.every(url=>/^https:\/\/owner-[0-9a-f]{20}\.localhost:\d+$/.test(url)) &&
+      new Set(origins.map(url=>new URL(url).hostname)).size===origins.length && /^[a-zA-Z0-9+/]{43}=$/.test(spki))
     browser=await chromium.launch({args:['--ignore-certificate-errors-spki-list='+spki,
-      '--host-resolver-rules=MAP '+new URL(origin).hostname+' 127.0.0.1']})
+      '--host-resolver-rules='+origins.map(url=>'MAP '+new URL(url).hostname+' 127.0.0.1').join(', ')]})
     report.chromium=browser.version()
+    if (reviewing) {
+      const {exercise}=await import('./reviewer-browser.mjs')
+      return await exercise({browser,origins,command,report,dir,delayView,heading,button,axe,
+        stage:name=>{stage=name},check})
+    }
     const context=await browser.newContext({viewport:{width,height},hasTouch:touch,
       isMobile:touch,serviceWorkers:'block'})
     let unexpected=false,starts=0,logouts=0,accessVisits=0
@@ -330,6 +338,6 @@ try {
   for (const args of [[1440,900,false],[390,844,true]]) await run(...args)
 } catch (error) {
   // Preserve only a stage and source locations. Browser errors may include private values.
-  console.error('FAIL',stage,error.name,error.stack.match(/browser\.mjs:\d+:\d+/g))
+  console.error('FAIL',stage,error.name,error.stack.match(/(?:reviewer-)?browser\.mjs:\d+:\d+/g))
   process.exitCode=1
 }
