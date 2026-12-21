@@ -1,0 +1,7 @@
+{
+  "name": "personal-dashboard-acceptance",
+  "private": true,
+  "type": "module",
+  "scripts": {"test": "node --test markers.test.mjs tests/*.test.mjs"},
+  "devDependencies": {"axe-core":"4.14.1", "playwright":"1.62.1"}
+}
