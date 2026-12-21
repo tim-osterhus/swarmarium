@@ -16,7 +16,7 @@ import sys
 import time
 from typing import Any, NoReturn, Sequence
 
-from swarmarium import budgets
+from swarmarium import activation_view, budgets
 from swarmarium.capabilities import load_profile
 from swarmarium.client import SwarmariumAPIError, SwarmariumClient, token_from_env
 from swarmarium.enrollment_cli import (
@@ -242,6 +242,16 @@ def build_parser() -> _JsonArgumentParser:
     selector = p_revoke.add_mutually_exclusive_group(required=True)
     selector.add_argument("--device")
     selector.add_argument("--agent")
+    p_revoke.add_argument("--notify-message", type=int, help="After revocation, mark this sender's message critical.")
+
+    priority = subparsers.add_parser("priority", help="Owner-only urgency on a current message or assignment.")
+    priority.add_argument("--home", type=Path, required=True)
+    priority.add_argument("--level", choices=activation_view.PRIORITIES[:-1], required=True)
+    target = priority.add_mutually_exclusive_group(required=True)
+    target.add_argument("--message", type=int)
+    target.add_argument("--order")
+    priority.add_argument("--version", type=int)
+    priority.add_argument("--agent")
 
     p_pair = subparsers.add_parser("pair", help="Enroll an agent from a private invitation file.")
     p_pair.add_argument("--url", required=True)
@@ -619,7 +629,11 @@ def _cmd_owner(args: argparse.Namespace) -> int:
         elif args.command == "budget-set":
             result = budgets.configure(store, args.unit, args.limit)
         elif args.command == "revoke":
-            result = store.revoke_access(device_id=args.device, agent_id=args.agent)
+            result = activation_view.revoke_and_alert(store, device_id=args.device, agent_id=args.agent,
+                                                      message_id=args.notify_message)
+        elif args.command == "priority":
+            result = activation_view.set_priority(store, args.level, message_id=args.message,
+                                                  order_id=args.order, version=args.version, agent_id=args.agent)
         else:
             with open_new_private_file(args.out) as stream:
                 try:
@@ -871,7 +885,7 @@ def _run_command(args: argparse.Namespace) -> int:
         return _cmd_seed_test_actors(args)
     if cmd == "serve":
         return _cmd_serve(args)
-    if cmd in ("init", "invite", "revoke", "budget-set"):
+    if cmd in ("init", "invite", "revoke", "priority", "budget-set"):
         return _cmd_owner(args)
     if cmd in ("pair", "renew", "budget-offer", "budget-status", "budget-withdraw", "budget-settle"):
         return _cmd_enroll(args)

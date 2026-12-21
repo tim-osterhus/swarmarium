@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import hashlib
+import json
 from contextlib import asynccontextmanager
 from datetime import timedelta
 import socket
@@ -46,10 +47,12 @@ def _env(client):
 
 
 @asynccontextmanager
-async def _session(client, *, token_file=None):
+async def _session(client, *, token_file=None, inbox_hints=None):
     env = _env(client)
     if token_file is not None:
         env = {"SWARMARIUM_URL": client.base_url, "SWARMARIUM_TOKEN_FILE": str(token_file)}
+    if inbox_hints:
+        env["SWARMARIUM_MCP_INBOX_HINTS"] = str(inbox_hints)
     params = StdioServerParameters(
         command=sys.executable,
         args=["-m", "swarmarium.mcp_server"],
@@ -289,5 +292,54 @@ def test_mcp_connection_error_omits_configured_authority_and_token():
             async with _session(client) as session:
                 message = await _error(session, "me", "CONNECTION_ERROR")
                 assert client.base_url not in message and client.token not in message
+
+        asyncio.run(exercise())
+
+
+def test_opt_in_inbox_hint_over_stdio_is_scoped_and_nonrecursive(tmp_path):
+    from swarmarium.activation_view import set_priority
+    from tests.test_activation import environment
+
+    with environment(tmp_path.resolve()) as r:
+        reviewer = SwarmariumClient(r.cfg["gateway"], r.p.tokens["final"])
+        other = SwarmariumClient(r.cfg["gateway"], r.p.tokens["check"])
+        r.inbox()
+        r.inbox()
+        r.inbox()
+        first, second, third = reviewer.pickup()["messages"]
+        reviewer.record_receipt(first["message_id"], "OBSERVED")
+        set_priority(r.p.store, "high", message_id=second["message_id"])
+        set_priority(r.p.store, "informational", message_id=third["message_id"])
+        r.update(mcp_hints=True)
+        before = reviewer.list_inbox()
+
+        async def exercise():
+            async with _session(reviewer) as plain:
+                base = await plain.call_tool("list_sessions", {})
+                assert not base.isError and base.meta is None and len(base.content) == 1
+            async with _session(other, inbox_hints=r.root) as foreign:
+                result = await foreign.call_tool("list_sessions", {})
+                assert not result.isError and result.meta is None and len(result.content) == 1
+            async with _session(reviewer, inbox_hints=r.root) as enabled:
+                for tool in ("me", "list_inbox", "pickup"):
+                    result = await enabled.call_tool(tool, {})
+                    assert not result.isError and result.meta is None
+                assert not r.entries()
+                result = await enabled.call_tool("list_sessions", {})
+                assert not result.isError
+                assert result.structuredContent == base.structuredContent
+                assert result.content[0] == base.content[0]
+                hint = {"unread": 2, "urgency": "high", "hint": "Check the Swarmarium inbox."}
+                assert result.meta == {"swarmarium/inbox": hint}
+                assert json.loads(result.content[1].text) == hint
+                repeated = await enabled.call_tool("list_work_orders", {})
+                assert not repeated.isError and repeated.meta is None and len(repeated.content) == 1
+            async with _session(reviewer, inbox_hints=r.root) as restarted:
+                assert (await restarted.call_tool("list_sessions", {})).meta is None
+                r.update(enabled=False)
+                assert (await restarted.call_tool("list_sessions", {})).structuredContent == base.structuredContent
+            assert reviewer.list_inbox() == before
+            entry, = r.entries()
+            assert entry["path"] == "mcp" and entry["delivery"] == "offered"
 
         asyncio.run(exercise())

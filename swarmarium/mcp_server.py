@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
+from pathlib import Path
 import re
 import sys
 from collections.abc import Callable
@@ -14,14 +16,26 @@ from typing import Any, get_args, get_origin
 from .client import SwarmariumAPIError, SwarmariumClient, token_from_env
 
 
-def _create_server(client: SwarmariumClient):
+def _inbox_hint(directory, client):
+    from .activation import cycle
+
+    try:
+        result = cycle(directory, mcp_client=client)
+        return result if isinstance(result, dict) else None
+    except Exception:
+        # A secondary metadata check must not hide or retry a successful tool call.
+        return None
+
+
+def _create_server(client: SwarmariumClient, *, inbox_hints: Path | None = None):
+    from mcp import types
     from mcp.server.fastmcp import FastMCP
     from mcp.server.fastmcp.exceptions import ToolError
 
     operations: dict[str, tuple[Callable[..., dict[str, Any]], Signature]] = {}
 
     class SwarmariumMCP(FastMCP):
-        async def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        async def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any] | types.CallToolResult:
             if name not in operations:
                 raise ToolError("[UNKNOWN_TOOL] Swarmarium does not expose that tool.")
             operation, operation_signature = operations[name]
@@ -45,7 +59,19 @@ def _create_server(client: SwarmariumClient):
                     raise ToolError(f"[INVALID_ARGUMENTS] Invalid type for {key}.")
 
             try:
-                return await asyncio.to_thread(operation, **arguments)
+                result = await asyncio.to_thread(operation, **arguments)
+                if inbox_hints is not None and inbox_hints.is_absolute() and name in (
+                    "list_work_orders", "get_work_order", "list_sessions", "get_checkpoint",
+                ):
+                    hint = await asyncio.to_thread(_inbox_hint, inbox_hints, client)
+                    if hint:
+                        return types.CallToolResult(
+                            structuredContent=result,
+                            content=[types.TextContent(type="text", text=json.dumps(result, indent=2)),
+                                     types.TextContent(type="text", text=json.dumps(hint))],
+                            _meta={"swarmarium/inbox": hint},
+                        )
+                return result
             except SwarmariumAPIError as exc:
                 # The gateway body and transport errors can contain private data.
                 code = exc.code
@@ -173,7 +199,8 @@ def main() -> int:
         print("SWARMARIUM_URL must be a valid HTTP or HTTPS URL.", file=sys.stderr)
         return 2
     try:
-        server = _create_server(client)
+        hints = os.environ.get("SWARMARIUM_MCP_INBOX_HINTS")
+        server = _create_server(client, inbox_hints=Path(hints) if hints else None)
     except ModuleNotFoundError as exc:
         if exc.name != "mcp":
             raise

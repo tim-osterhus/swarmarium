@@ -152,6 +152,19 @@ Review exact revisions independently. Record meaningful user benefit, frequency 
 
 **Exit check.** A replacement lead can identify direct contributions, related changes, duplicates, dissent, outstanding reviews and who authorized each action. Report the measured operation and workload behind every speedup.
 
+## 5.5. Autonomous activation and live coordination
+
+One authority inbox serves manual pickup, owner-approved wake, active-turn steering and optional hints on ordinary MCP reads. Keep work content and authorization at the authority. A registered Codex adapter checks the local owner, profile, home, exact thread, model and daemon. Remain outbound and time bounded. No idle inference, cancellation, lock takeover or replacement thread.
+
+- **Informational** stays available on the next check. It never starts or steers a turn.
+- **Normal** waits while busy and may wake an eligible idle or unloaded thread.
+- **High** may also steer a relevant opted-in active turn with a fixed hint and exact expected turn ID.
+- **Critical** applies the restriction at the authority first. Then notify only still-authorized recipients under the same urgency, scope and budget checks. A notification cannot grant access.
+
+Keep escalation under local owner control. Persist the exact intent before dispatch, coalesce eligible events, enforce a shared allowance and backoff, and retain delivery evidence independently of turn activity, OBSERVED, ACKNOWLEDGED, decisions and completion. Re-evaluate a definitive steer rejection once. Hold unknown outcomes across restarts. Keep pull available on unsupported or offline harnesses.
+
+**Exit check.** Test every priority against idle, unloaded, active and locked states. Verify revocation with failed delivery, races, reconnect, duplicate suppression, lost replies, same-turn delivery and scope-filtered MCP compatibility. Separate fixture proof from signed-in and cross-machine qualification. See the [owner guide and delivery limits](activation.md).
+
 ## 6. Measure whether coordination helped
 
 Use three matched arms under the [v1.0 benchmark protocol](swarmarium-v1.0.md#9-collective-advantage). Compare a well-prepared solo implementer, a team that delegates dynamically, and one capable implementer who hands a frozen attempt to a separate adversarial QA reviewer and then reconciles the findings personally. The reviewer tests and challenges the attempt without editing it. Keep this internal QA pass separate from the common independent acceptance review.

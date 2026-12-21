@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 from urllib.parse import parse_qsl, unquote, urlsplit
 
-from swarmarium import budgets
+from swarmarium import activation_view, budgets
 from swarmarium.models import (
     StrictJSONDecodeError,
     SwarmariumError,
@@ -556,6 +556,13 @@ class SwarmariumRequestHandler(BaseHTTPRequestHandler):
             if withdraw:
                 return 200, store.withdraw_session(token, body["session_id"])
             return 200, store.publish_session(token, body["session_id"], body["capabilities"])
+
+        if segments == ["v1", "activation"] and isinstance(store, SqliteStore):
+            self._require_method(method, ("POST",))
+            if query or self.headers.get_all("Idempotency-Key") is not None:
+                raise _FramingError(400, "BAD_REQUEST", "Unexpected activation parameters")
+            token = self._extract_bearer_token()
+            return 200, activation_view.snapshot(store, token, self._read_json_object_body())
 
         # GET /v1/me
         if segments == ["v1", "me"]:
