@@ -584,6 +584,13 @@ class SwarmariumRequestHandler(BaseHTTPRequestHandler):
             sent = _parse_bool_param("sent", params.get("sent", "false"))
             return 200, store.list_inbox(token, after_seq=after_seq, limit=limit, sent=sent)
 
+        # GET /v1/inbox/pending
+        if segments == ["v1", "inbox", "pending"] and isinstance(store, SqliteStore):
+            self._require_method(method, ("GET",))
+            token = self._extract_bearer_token()
+            _parse_query_params(query, frozenset())
+            return 200, store.list_pending_inbox(token)
+
         # POST /v1/inbox/{message_id}/receipt
         if len(segments) == 4 and segments[:2] == ["v1", "inbox"] and segments[3] == "receipt":
             self._require_method(method, ("POST",))

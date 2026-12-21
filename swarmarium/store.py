@@ -1183,6 +1183,11 @@ class AuthorityStore:
     def list_inbox(
         self, token: str, *, after_seq: int = 0, limit: int = 100, sent: bool = False
     ) -> dict[str, Any]:
+        return self._list_inbox(token, after_seq=after_seq, limit=limit, sent=sent)
+
+    def _list_inbox(
+        self, token: str, *, after_seq: int, limit: int, sent: bool, pending_only: bool = False
+    ) -> dict[str, Any]:
         ph = self._placeholder
         with self._transaction(write=False) as conn:
             actor = self._authenticate_in_txn(conn, token)
@@ -1209,6 +1214,7 @@ class AuthorityStore:
             actor_column = "sender_actor_id" if sent else "recipient_actor_id"
             can_request = actor.has_permission("work:submit" if sent else "work:review")
             can_complete = actor.has_permission("work:review" if sent else "work:submit")
+            pending_filter = "AND m.acknowledged_at_ms IS NULL" if pending_only else ""
             with _cursor(conn) as cur:
                 cur.execute(
                     f"""
@@ -1227,6 +1233,7 @@ class AuthorityStore:
                                       AND s.revision = m.submission_revision
                     JOIN audit_events a ON a.seq = m.message_id
                     WHERE m.{actor_column} = {ph} AND m.message_id > {ph}
+                      {pending_filter}
                       AND ((m.kind = 'REVIEW_REQUEST' AND {ph})
                            OR (m.kind = 'REVIEW_COMPLETED' AND {ph}))
                     ORDER BY m.message_id ASC LIMIT {ph}
@@ -2285,6 +2292,16 @@ class SqliteStore(AuthorityStore):
     def init_schema(self) -> None:
         self._enable_wal()
         super().init_schema()
+
+    def _schema_statements(self) -> tuple[str, ...]:
+        return super()._schema_statements() + (
+            "CREATE INDEX IF NOT EXISTS idx_review_messages_pending_recipient_seq "
+            "ON review_messages (recipient_actor_id, message_id) WHERE acknowledged_at_ms IS NULL",
+        )
+
+    def list_pending_inbox(self, token: str) -> dict[str, Any]:
+        page = self._list_inbox(token, after_seq=0, limit=100, sent=False, pending_only=True)
+        return {"messages": page["messages"]}
 
     # --- Owner-managed project enrollment ---
 

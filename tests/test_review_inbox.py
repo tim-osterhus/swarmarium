@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 import json
+from unittest.mock import patch
 
 import pytest
 
@@ -177,3 +178,24 @@ def test_supersession_paging_independent_reviewer_and_legacy_submit(project):
     worker.submit_work_order(legacy, 2, 1, REF, SHA, {"checks": 1})
     reviewer.review_work_order(legacy, 3, 1, SHA, "APPROVE")
     assert len(worker.list_inbox()["messages"]) == len(reviewer.list_inbox()["messages"]) == 2
+
+
+def test_zero_wait_pickup_across_backends(project, backend_dsn):
+    _, start = project
+    _, clients = start()
+    oid = claim(clients)
+    clients["worker-a"].submit_work_order(oid, 2, 1, REF, SHA, {"ok": True}, reviewer_actor_id="reviewer-1")
+    reviewer = clients["reviewer-1"]
+    pending = reviewer.list_inbox()["messages"]
+    expected_paths = ["/v1/inbox/pending"]
+    if backend_dsn[0] != "sqlite":
+        expected_paths.append("/v1/inbox")
+    with patch.object(reviewer, "request", wraps=reviewer.request) as request:
+        assert reviewer.pickup() == {"messages": pending}
+        assert [call.args[1] for call in request.call_args_list] == expected_paths
+    mid = pending[0]["message_id"]
+    reviewer.record_receipt(mid, "OBSERVED")
+    assert reviewer.pickup()["messages"] == reviewer.list_inbox()["messages"]
+    reviewer.record_receipt(mid, "ACKNOWLEDGED")
+    assert reviewer.pickup() == {"messages": []}
+    assert reviewer.list_inbox()["messages"][0]["acknowledged_at_ms"] is not None

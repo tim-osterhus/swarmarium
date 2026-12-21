@@ -94,7 +94,13 @@ For dashboard integration, pin the gateway contract and test scoped reads, expir
 
 ## 9. Collective advantage
 
-Use the **same well-structured workspace** for a single implementing agent and a dynamically organized team. Match input revision, available tools, model eligibility, budget, acceptance tests and mandatory independent review. Vary only the execution strategy in the primary comparison. Include a tightly coupled task as a control, a parallel investigation and a forced interruption at a fixed work boundary. Record chosen team size over time, including a decision to remain solo. A separate paired test with and without structured context can estimate the workspace effect.
+Compare three execution strategies on the **same well-structured workspace**. Freeze the input revision, instructions, available tools, model eligibility, aggregate resource limits, wall-time limit, acceptance tests and mandatory independent final review for every arm. Use isolated checkouts. Vary only the execution strategy.
+
+1. One capable implementer handles the work alone.
+2. A team organizes itself dynamically. Record team size over time, including a choice to remain solo.
+3. One capable implementer freezes a first attempt. A separate adversarial QA reviewer independently seeks counterexamples, reproduces failures and reports evidence without editing the attempt. The original implementer reconciles each finding, records fixes or reasons for disagreement and reruns validation. Retain both revisions and the findings. Charge all reviewer time, waits and reconciliation to this arm.
+
+Blind final evaluators to the arm and contributor identities. Apply identical held-out validation and quality criteria to all final artifacts. The third arm's internal reviewer cannot act as the common evaluator. Measure elapsed time to a verified result, summed worker effort including overlapping work, reproducible defects found and fixed, escaped defects, regressions and final quality. Preselect pairwise comparisons and account for multiple comparisons. Include a tightly coupled task as a control, a parallel investigation and a forced interruption at a fixed work boundary. A separate paired test with and without structured context can estimate the workspace effect.
 
 Report context tokens or bytes loaded and reloaded, coordination messages and wait time, duplicated work, time to resume and finish, human touches and minutes, review and rework, total cost and regressions. Separate required approvals from avoidable intervention. Count failed and blocked runs. Report when the single worker wins. The concurrency drill in section 8 establishes capacity and does not prescribe a team size.
 

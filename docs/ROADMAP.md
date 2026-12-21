@@ -154,7 +154,9 @@ Review exact revisions independently. Record meaningful user benefit, frequency 
 
 ## 6. Measure whether coordination helped
 
-Follow the [v1.0 benchmark protocol](swarmarium-v1.0.md#9-collective-advantage). Compare a strong single worker with a self-organizing team using the same high-quality context and mandatory checks. Include serial, parallel and interrupted work. Match budgets and compare blinded, verified outcomes. Retain independent attempts and a single-coordinator relay as additional baselines.
+Use three matched arms under the [v1.0 benchmark protocol](swarmarium-v1.0.md#9-collective-advantage). Compare a well-prepared solo implementer, a team that delegates dynamically, and one capable implementer who hands a frozen attempt to a separate adversarial QA reviewer and then reconciles the findings personally. The reviewer tests and challenges the attempt without editing it. Keep this internal QA pass separate from the common independent acceptance review.
+
+Give each arm the same base, inputs, structured workspace, tools, model eligibility, aggregate budget and validation gates. Include reviewer effort and implementer reconciliation in the third arm's budget. Blind the final comparisons. Measure elapsed time, total worker effort, defects discovered, corrections, remaining defects and verified quality. Include serial, parallel and interrupted work. Retain independent attempts and a single-coordinator relay as additional baselines.
 
 Record context loaded and reloaded, coordination time, waits, duplicated work, review latency, compute, failed calls, time to recover, regressions and total cost. Count human minutes and interventions by cause, including copying context, moving artifacts, chasing stalled work, switching providers and notifying reviewers. Separate necessary approvals from avoidable friction. Use recurring costs to prioritize the next improvements.
 

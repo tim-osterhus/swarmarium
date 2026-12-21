@@ -325,6 +325,27 @@ class SwarmariumClient:
         """Return the first batch still needing acknowledgment. Never mark delivery on read."""
         if type(wait_seconds) is not int or not 0 <= wait_seconds <= 300:
             raise SwarmariumAPIError(400, "INVALID_WAIT", "wait_seconds must be between 0 and 300")
+        if wait_seconds == 0:
+            try:
+                status, body = self.request("GET", "/v1/inbox/pending")
+            except SwarmariumAPIError as exc:
+                if (exc.status_code, exc.code) != (404, "NOT_FOUND"):
+                    raise
+            else:
+                messages = body.get("messages")
+                if status != 200 or not isinstance(messages, list) or len(messages) > 100:
+                    raise SwarmariumAPIError(status, "INVALID_RESPONSE", "Invalid pending inbox page", body=body)
+                previous = 0
+                for message in messages:
+                    if (not isinstance(message, dict) or type(message.get("message_id")) is not int
+                            or message["message_id"] <= previous or "acknowledged_at_ms" not in message
+                            or message["acknowledged_at_ms"] is not None
+                            or message.get("kind") not in ("REVIEW_REQUEST", "REVIEW_COMPLETED")
+                            or not isinstance(message.get("work_order_id"), str) or not message["work_order_id"]
+                            or type(message.get("submission_revision")) is not int or message["submission_revision"] < 1):
+                        raise SwarmariumAPIError(status, "INVALID_RESPONSE", "Invalid pending inbox message", body=body)
+                    previous = message["message_id"]
+                return {"messages": messages}
         deadline = time.monotonic() + wait_seconds
         cursor = 0
         while True:
