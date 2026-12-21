@@ -1,0 +1,260 @@
+"""Private macOS loopback origin. The local password app is never mounted."""
+
+import argparse
+import json
+import logging
+import os
+import re
+import sys
+from pathlib import Path
+
+import jwt
+from werkzeug.wrappers import Request, Response
+
+from .owner_store import (
+    Identity,
+    administer,
+    initialize,
+    now_ms,
+    owner,
+    session,
+    transaction,
+)
+
+HOST = "tim-ko.swarmarium.com"
+ORIGIN = "https://" + HOST
+COOKIE = "__Host-swarmarium-owner"
+PORT = 8789
+FILES = {
+    "index.html": "text/html",
+    "app.js": "text/javascript",
+    "style.css": "text/css",
+}
+
+
+def unique(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError
+    return obj
+
+
+def authenticate(identity, keys, token):
+    """No URL, identity or algorithm is selected by unverified input."""
+    if (
+        not re.fullmatch(r"[\w-]+\.[\w-]+\.[\w-]+", token, re.ASCII)
+        or len(token) > 16384
+    ):
+        return None
+    header = jwt.get_unverified_header(token)
+    kid = header.get("kid")
+    if (
+        set(header) != {"alg", "typ", "kid"}
+        or header["typ"] != "JWT"
+        or header["alg"] != "RS256"
+        or not isinstance(kid, str)
+        or not re.fullmatch("[a-zA-Z0-9_-]{1,128}", kid)
+    ):
+        return None
+    key = keys.get_signing_key(kid)
+    if key.key_id != kid or key.algorithm_name != "RS256" or key.key_type != "RSA":
+        return None
+    claims = jwt.decode(
+        token,
+        key,
+        algorithms=["RS256"],
+        issuer=identity.issuer,
+        audience=identity.audience,
+        subject=identity.subject,
+        options={
+            "require": ["iss", "aud", "sub", "iat", "nbf", "exp", "email", "type"]
+        },
+    )
+    if (
+        claims["type"] != "app"
+        or claims["email"] != identity.email
+        or claims.get("email_verified", True) is not True
+        or claims["aud"] not in (identity.audience, [identity.audience])
+        or any(type(claims[k]) is not int for k in ("exp", "iat", "nbf"))
+        or max(claims["iat"], claims["nbf"]) >= claims["exp"]
+    ):
+        return None
+    return claims["exp"] * 1000
+
+
+def reply(status, state):
+    return Response(json.dumps(dict(state=state)), status, mimetype="application/json")
+
+
+def api(req, db, account, deadline):
+    if (
+        req.headers.get("Origin") != ORIGIN
+        or req.mimetype != "application/json"
+        or req.headers.get("Sec-Fetch-Site", "same-origin") != "same-origin"
+        or len(req.cookies.getlist(COOKIE)) > 1
+        or not 0 < (req.content_length or 0) <= 1024
+    ):
+        return reply(403, "refused")
+    op = req.path.removeprefix("/owner/v1/")
+    if op not in ("start", "session", "view", "logout"):
+        return reply(404, "unavailable")
+    try:
+        data = json.loads(req.get_data().decode(), object_pairs_hook=unique)
+    except (ValueError, RecursionError):
+        return reply(400, "invalid")
+    if data != {} and not (
+        op == "view"
+        and isinstance(data, dict)
+        and set(data) == {"locator"}
+        and isinstance(data["locator"], str)
+        and re.fullmatch("[a-f0-9]{32}", data["locator"])
+    ):
+        return reply(400, "invalid")
+    status, body, changed = session(
+        db,
+        account,
+        op,
+        data.get("locator"),
+        req.cookies.get(COOKIE, ""),
+        req.headers.get("X-Personal-Binding", ""),
+        deadline,
+    )
+    response = Response(json.dumps(body), status, mimetype="application/json")
+    if changed is not None:
+        response.set_cookie(
+            COOKIE,
+            changed,
+            path="/",
+            secure=True,
+            httponly=True,
+            samesite="Strict",
+            max_age=None if changed else 0,
+        )
+    return response
+
+
+def application(path, assets, *, keys=None):
+    with transaction(path) as db:
+        identity, account, _ = owner(db)
+    if keys is None:
+        keys = jwt.PyJWKClient(
+            identity.issuer + "/cdn-cgi/access/certs", timeout=4, lifespan=300
+        )
+    files = {
+        "/" if name == "index.html" else "/" + name: (
+            (assets / name).read_bytes(),
+            mime,
+        )
+        for name, mime in FILES.items()
+    }
+
+    def dispatch(req):
+        if (
+            req.environ.get("HTTP_HOST") != HOST
+            or req.remote_addr != "127.0.0.1"
+            or req.query_string
+            or "Authorization" in req.headers
+        ):
+            return reply(403, "refused")
+        try:
+            deadline = authenticate(
+                identity, keys, req.headers.get("Cf-Access-Jwt-Assertion", "")
+            )
+        except jwt.PyJWKClientConnectionError:
+            return reply(503, "disconnected")
+        except (jwt.PyJWTError, ValueError, TypeError, OverflowError):
+            return reply(403, "refused")
+        if deadline is None:
+            return reply(403, "refused")
+        # Network I/O is complete. Disabling, deleting and serving serialize here.
+        with transaction(path) as db:
+            if owner(db) != (identity, account, 1) or deadline <= now_ms():
+                return reply(403, "refused")
+            if req.method in ("GET", "HEAD") and req.path in files:
+                content, mime = files[req.path]
+                return Response(content, mimetype=mime)
+            if req.method == "POST" and req.path.startswith("/owner/v1/"):
+                return api(req, db, account, deadline)
+            return reply(404, "unavailable")
+
+    @Request.application
+    def handle(req):
+        try:
+            response = dispatch(req)
+        except Exception:
+            # Never serve stale data or include a request, path or exception in diagnostics.
+            response = reply(503, "disconnected")
+        response.headers.update(
+            {
+                "Cache-Control": "private, no-store",
+                "Referrer-Policy": "no-referrer",
+                "X-Content-Type-Options": "nosniff",
+                "X-Frame-Options": "DENY",
+                "Cross-Origin-Resource-Policy": "same-origin",
+                "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; form-action 'none'; base-uri 'none'",
+            }
+        )
+        return response
+
+    return handle
+
+
+def server(app, port=PORT):
+    from waitress import create_server
+
+    return create_server(
+        app,
+        host="127.0.0.1",
+        port=port,
+        threads=4,
+        max_request_body_size=1024,
+        max_request_header_size=32768,
+        expose_tracebacks=False,
+        clear_untrusted_proxy_headers=True,
+        channel_timeout=30,
+        ident="",
+    )
+
+
+def main():
+    if sys.platform != "darwin" or os.geteuid() == 0:
+        raise SystemExit("Requires an unprivileged macOS operator")
+    os.umask(0o077)
+    logging.disable(logging.CRITICAL)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("state", type=Path)
+    parser.add_argument(
+        "action",
+        choices=("init", "enable", "disable", "status", "add", "remove", "serve"),
+    )
+    args = parser.parse_args()
+    root = args.state
+    if not root.is_absolute() or root.resolve() != root:
+        raise SystemExit("Use an absolute physical state directory")
+    path = root / "owner.sqlite"
+    if args.action == "serve":
+        assets = Path(sys.prefix) / "share" / "swarmarium" / "personal-owner"
+        server(application(path, assets)).run()
+        return
+    data = {}
+    if args.action in ("init", "add", "remove"):
+        data = json.loads(
+            sys.stdin.buffer.read(16384).decode(), object_pairs_hook=unique
+        )
+        if not isinstance(data, dict):
+            raise ValueError
+    if args.action == "init":
+        initialize(path, Identity(**data))
+        result = {"enabled": False}
+    else:
+        result = administer(path, args.action, data)
+    print(json.dumps(result))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        raise SystemExit(
+            "Owner operation failed. Check installation, binding, state and permissions."
+        ) from None

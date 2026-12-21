@@ -11,6 +11,7 @@ requires-python = ">=3.11"
 dependencies = []
 
 [project.optional-dependencies]
+owner = ["Werkzeug>=3.1.9,<4", "PyJWT[crypto]>=2.15.1,<3", "waitress>=3.0.2,<4"]
 personal = ["Flask>=3.1,<4", "argon2-cffi>=23.1", "cryptography>=44"]
 peer = ["cryptography>=44"]
 mcp = ["mcp>=1.30,<2"]
