@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import sys
+from importlib.resources import files
 from pathlib import Path
 
 import jwt
@@ -73,6 +74,9 @@ def authenticate(identity, keys, token):
     if (
         claims["type"] != "app"
         or claims["email"] != identity.email
+        or claims.get("service_token_status")
+        or "service_token_id" in claims
+        or "common_name" in claims
         or claims.get("email_verified", True) is not True
         or claims["aud"] not in (identity.audience, [identity.audience])
         or any(type(claims[k]) is not int for k in ("exp", "iat", "nbf"))
@@ -233,14 +237,16 @@ def main():
         raise SystemExit("Use an absolute physical state directory")
     path = root / "owner.sqlite"
     if args.action == "serve":
-        assets = Path(sys.prefix) / "share" / "swarmarium" / "personal-owner"
+        # This directory only exists in the separately built operator zipapp.
+        assets = files(__package__).joinpath("public")
         server(application(path, assets)).run()
         return
     data = {}
     if args.action in ("init", "add", "remove"):
-        data = json.loads(
-            sys.stdin.buffer.read(16384).decode(), object_pairs_hook=unique
-        )
+        raw = sys.stdin.buffer.read(16385)
+        if len(raw) > 16384:
+            raise ValueError
+        data = json.loads(raw.decode(), object_pairs_hook=unique)
         if not isinstance(data, dict):
             raise ValueError
     if args.action == "init":
