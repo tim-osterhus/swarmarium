@@ -1,6 +1,6 @@
 # Connect a scoped orchestrator
 
-The 0.2.0 candidate adds a scoped MCP profile for creating work orders and following their status on an enrolled SQLite project. Use a dedicated creator identity for each connector. On ordinary worker connections, continue to use the [worker MCP setup](mcp.md).
+The 0.2.0 Developer Preview adds a scoped MCP profile for creating work orders and following their status on an enrolled SQLite project. Use a dedicated creator identity for each connector. On ordinary worker connections, continue to use the [worker MCP setup](mcp.md).
 
 ## Issue a protected grant
 

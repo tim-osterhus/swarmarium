@@ -8,9 +8,9 @@ Try the [local project](quickstart.md) and [reviewed handoff](first-handoff.md) 
 
 Require an independent operator to install without coaching, pair a separate participant, complete and verify work, revoke access and restore the current project. Record failed steps, manual help, expired credentials and recovery time. Preserve the same controls for people who decline participation. One operator using several identities leaves independent custody unproven.
 
-## Scoped orchestration · 0.2.0 candidate
+## Scoped orchestration · 0.2.0 Developer Preview
 
-A creator can keep using the CLI and `work:create`. The [worker MCP profile](mcp.md) handles work on an existing connection. The candidate [orchestrator MCP profile](orchestration-mcp.md) opens orders and reads scoped status. A separate grant exposes owner-gated worker requests during [offline Codex launch evaluation](codex-launch.md). Native-client interoperability and live launch remain qualification gates.
+A creator can keep using the CLI and `work:create`. The [worker MCP profile](mcp.md) handles work on an existing connection. The [orchestrator MCP profile](orchestration-mcp.md) opens orders and reads scoped status. A separate grant exposes owner-gated worker requests during [offline Codex launch evaluation](codex-launch.md). Native-client interoperability and live launch remain qualification gates.
 
 Start with Codex. Obtain local owner approval, verify harness capabilities, set budget, deadline, concurrency and model limits, and persist one launch intent per request. Give the new worker a fresh scoped identity and only the permitted MCP tools. Automatically connect to the intended project before assigning its first task. Require successful `me` and `pickup` with the expected actor, project and scope. Fail closed on a mismatch. On restart reconcile the recorded launch and writer ownership before any action. Never fork a replacement on uncertainty. Revoke and clean up on failure, cancellation, expiry or completion. Extend to other harnesses only after proving these controls.
 
