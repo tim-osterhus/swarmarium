@@ -1,6 +1,6 @@
 # Connect a worker with MCP
 
-The optional stdio server connects one worker to one authority. It uses the same work-order client as the CLI. Create orders with the [creator CLI](first-handoff.md#creator-opens-the-order) and a separate `work:create` grant. This MCP profile has no creation, enrollment or worker-spawning tool.
+The optional stdio server connects one worker to one authority. It uses the same work-order client as the CLI. Create orders with the [creator CLI](first-handoff.md#creator-opens-the-order) and a separate `work:create` grant, or use the candidate's [scoped orchestrator MCP](orchestration-mcp.md). An owner enables scoped orchestration explicitly through a dedicated grant.
 
 1. From the verified source, install `python -m pip install ".[peer,mcp]"` in a dedicated environment. Complete [pairing and approval](peer-onboarding.md#verify-approve-or-decline). Use a separate grant per role.
 2. Give the harness the exact `SWARMARIUM_URL`, absolute `SWARMARIUM_TOKEN_FILE` pointing to `worker.token`, and absolute `SWARMARIUM_WORKER_WRAP_FILE` pointing to the separate `worker.wrap`. Keep device credentials, device wrapping keys, invitation, authority files and provider secrets outside its reach. Do not set `SWARMARIUM_TOKEN`. Protect both worker files. A process able to read both can use the grant.

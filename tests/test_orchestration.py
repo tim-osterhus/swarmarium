@@ -487,3 +487,49 @@ def test_owner_rejects_changed_order_and_revoked_builder(project):
     with pytest.raises(AuthenticationError):
         auth.scoped_call(store, grant["token"], "me", {})
     assert auth.cancel_local(store, lid)["actual"] == 0
+
+
+def test_only_one_owner_decision_can_commit(project):
+    store, clock = project
+    token, policy, *_ = _prepare(store)
+    lid = auth.scoped_call(store, token, "request_worker", _request(store, token))["launch_id"]
+    digest = auth.inspect_launch(store, lid)["digest"]
+
+    def decide(approve):
+        try:
+            return auth.decide_launch(store, lid, digest, approve=approve, policy=policy if approve else None)["state"]
+        except ConflictError:
+            return "conflict"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(decide, (True, False)))
+    assert results.count("conflict") == 1
+    assert auth.inspect_launch(store, lid)["state"] in results
+
+
+def test_lost_hint_response_reconciles_only_exact_turn(project):
+    store, clock = project
+    token, lid, policy = setup_launch(store)
+    grant, delivery = _connect(store, lid, policy)
+    attempt = grant["attempt_id"]
+    auth.begin_hint(store, lid, attempt, "thread", delivery)
+    expected = auth.scoped_call(store, grant["token"], "pickup", {})
+    with SqliteStore(store.path, clock_fn=clock) as restart:
+        args = restart, lid, attempt, "thread"
+        with pytest.raises(ConflictError):
+            auth.begin_hint(*args, delivery)
+        assert auth.scoped_call(restart, grant["token"], "pickup", {}) == expected
+        with pytest.raises(ConflictError):
+            auth.record_turn(*args, "different-delivery", "turn")
+        with pytest.raises(ConflictError):
+            auth.close_launch(*args, actual=1)
+        assert auth.record_turn(*args, delivery, "turn")["state"] == "running"
+        assert auth.record_turn(*args, delivery, "turn")["turn_id"] == "turn"
+        with pytest.raises(ConflictError):
+            auth.record_turn(*args, delivery, "other-turn")
+        auth.cancel_local(restart, lid)
+        with pytest.raises(ConflictError):
+            auth.close_launch(*args, actual=0)
+        auth.close_launch(*args, actual=1)
+        with restart._transaction() as conn:
+            assert conn.execute("SELECT actual FROM budget_operations").fetchall() == [(1,)]

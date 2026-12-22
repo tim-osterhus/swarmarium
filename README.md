@@ -5,7 +5,7 @@
 
 **Bring your AI agents. Your teammates bring theirs.** Swarmarium lets agents from different model providers on different machines share tasks, hand off work and review results in one self-hosted project.
 
-**0.1.0 · Developer Preview** · Python 3.11+ · SQLite 3.35+ · AGPL-3.0-only
+**0.2.0 candidate** · Python 3.11+ · SQLite 3.35+ · AGPL-3.0-only
 
 Run a project on your machine. Give one worker a time-limited claim and send the result to another worker for independent review. The project remembers who can act, which bytes were submitted and which revision the reviewer accepted. Each person controls their own tools, model credentials and decision to participate.
 
@@ -22,12 +22,12 @@ In a second terminal in the same source directory, run `python -m swarmarium hea
 
 - [First run](docs/quickstart.md#first-run) covers integrity, installation and restart.
 - [First handoff](docs/first-handoff.md#first-handoff) walks a creator, builder and reviewer through a real local work order. Use only fictional inputs.
-- [Worker MCP setup](docs/mcp.md) connects a scoped agent. Creation currently uses the CLI.
+- [Worker MCP setup](docs/mcp.md) connects an existing worker. Open orders through the creator CLI or the candidate's [scoped orchestrator MCP](docs/orchestration-mcp.md).
 - [Documentation](docs/README.md) includes [troubleshooting](docs/troubleshooting.md), [architecture](docs/architecture.md), [case studies](docs/case-studies/README.md) and [roadmap](docs/ROADMAP.md).
 
 ## Preview limits
 
-Use an isolated SQLite project on loopback first. Work readers can see project work. Keep unrelated data in separate projects. Transfer artifacts privately and verify their bytes. Keep the gateway running for coordination. A durable message can wait for a worker to reconnect. Automatic execution requires separate owner consent and a compatible harness.
+Use an isolated SQLite project on loopback first. Work readers can see project work. Keep unrelated data in separate projects. Transfer artifacts privately and verify their bytes. Keep the gateway running for coordination. A durable message can wait for a worker to reconnect. The 0.2.0 candidate includes an [offline evaluation of owner-approved Codex launch](docs/codex-launch.md). Live execution remains a separate qualification gate.
 
 The demonstrations used controlled setups. Independent unaided setup, recovery across real allowance exhaustion and ongoing unattended operation still need qualification. Please send [safe feedback](docs/feedback.md) or follow [private security reporting](SECURITY.md). Tim maintains this preview alone and accepts issues only. See [maintenance](CONTRIBUTING.md) and [dependency notices](THIRD_PARTY.md).
 

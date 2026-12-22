@@ -23,7 +23,7 @@ For the base authority on Windows, use the following commands after creating the
 For a protected worker running MCP, use a fresh environment and install the verified wheel with both extras. Substitute the actual wheel filename. The build above creates only the project wheel. Offline installation also requires compatible dependency wheels for the participant's platform in `wheels`.
 
 ```sh
-python -m pip install --no-index --find-links wheels "wheels/swarmarium-0.1.0-py3-none-any.whl[peer,mcp]"
+python -m pip install --no-index --find-links wheels "wheels/swarmarium-0.2.0-py3-none-any.whl[peer,mcp]"
 ```
 
 Run the command with the participant environment's Python. If installing from the verified checkout instead, use `python -m pip install ".[peer,mcp]"`. Pairing and protected CLI use require `peer` even without MCP. Legacy plaintext worker files can use MCP with just the `mcp` extra. After [owner approval](peer-onboarding.md#verify-approve-or-decline), follow the [worker-only environment and pickup checks](native-codex.md#configure-native-pickup).
@@ -69,7 +69,7 @@ Follow the [participant installation, protected key storage, restricted route an
 
 Worker processes get only the protected worker file and their separate private wrapping key. Keep the device wrapping key, device file and authority directory outside that account or sandbox. An environment variable alone does not enforce separation. An isolated participant uses a separate project for all data shared with its readers.
 
-See the [session and harness guide](harnesses.md) for the authenticated connection check, capability directory, Codex hook configuration and session limits.
+See the [session and harness guide](harnesses.md) for the authenticated connection check, capability directory, Codex hook configuration and session limits. For an isolated evaluation of scoped creation and status, issue a dedicated grant using the [orchestrator MCP guide](orchestration-mcp.md).
 
 ## Reconnect, rotate or revoke
 

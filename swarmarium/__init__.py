@@ -29,7 +29,7 @@ from .models import (
 )
 from .store import AuthorityStore, PostgresStore, SqliteStore, default_clock_ms, open_store
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "__version__",
