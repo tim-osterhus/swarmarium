@@ -104,7 +104,9 @@ class Transcript:
     def stop(self):
         self.calls.append("stop")
         self.stopped = True
-        return self.case != "writer_unknown"
+        if self.case == "preflight_stop_raises":
+            raise OSError("lost synthetic writer")
+        return self.case not in {"writer_unknown", "preflight_stop_unknown"}
 
     def thread(self):
         turns = []
@@ -170,6 +172,8 @@ class Transcript:
                 },
             }
             assert params == {"refreshToken": False}
+            if self.case in {"changed_account", "preflight_stop_unknown", "preflight_stop_raises"}:
+                reply["userId"] = "different-account"
             if self.case == "legacy_account":
                 del reply["userId"]
                 del reply["workspaceRouting"]
@@ -303,9 +307,8 @@ def test_one_hint_one_submission_and_independent_review(approved, monkeypatch, c
 @pytest.mark.parametrize(
     "case,reason,has_thread,zero_turn",
     [
-        ("legacy_account", "native_account_mismatch", False, True),
-        ("managed_config", "native_config_mismatch", False, True),
-        ("model_fallback", "native_model_unavailable", False, True),
+        ("preflight_stop_unknown", "native_writer_closure_unproven", False, True),
+        ("preflight_stop_raises", "native_writer_closure_unproven", False, True),
         ("create_lost", "native_reply_lost", False, True),
         ("extra_tool", "native_mcp_inventory_mismatch", True, True),
         ("wrong_identity", "scoped_identity_mismatch", True, True),
@@ -417,3 +420,180 @@ def test_native_wire_correlates_only_explicit_response(frames, last):
     else:
         assert transport.rpc("thread/read", threadId=THREAD) == {}
     assert sent == [{"id": 2, "method": "thread/read", "params": {"threadId": THREAD}}]
+
+
+@pytest.mark.parametrize(
+    "case,reason",
+    [
+        ("legacy_account", "native_account_mismatch"),
+        ("changed_account", "native_account_mismatch"),
+        ("managed_config", "native_config_mismatch"),
+        ("model_fallback", "native_model_unavailable"),
+    ],
+)
+def test_precreate_refusal_with_owned_writer_closed_settles_zero(approved, monkeypatch, case, reason):
+    store, _, launch_id, _, pin, _ = approved
+    result, transcript = execute(approved, monkeypatch, case)
+    assert result == {"state": "cancelled", "reason": reason}
+    state = auth.inspect_launch(store, launch_id)
+    assert state["actual"] == 0 and state["thread_id"] is None
+    assert state["delivery_id"] is None and state["turn_id"] is None
+    assert "thread/start" not in transcript.calls and "turn/start" not in transcript.calls
+    assert transcript.stopped
+    with store._transaction() as conn:
+        assert conn.execute("SELECT actual FROM budget_operations").fetchall() == [(0,)]
+        assert conn.execute(
+            "SELECT status, active_holder_id FROM work_orders WHERE work_order_id=?",
+            (state["request"]["work_order_id"],),
+        ).fetchone() == ("OPEN", None)
+        assert conn.execute(
+            "SELECT revoked_ms FROM scoped_grants WHERE grant_id=?", (state["execution_id"],),
+        ).fetchone()[0] is not None
+    assert not list(Path(pin["scratch"]).iterdir())
+    assert not (Path(pin["home"]) / ".swarmarium-launch.lock").exists()
+
+
+class SimulatedCrash(BaseException):
+    pass
+
+
+def leave_settled_files(approved, monkeypatch, case="zero"):
+    store, _, launch_id, _, pin, _ = approved
+
+    def crash_before_clean(self, *, unlock):
+        assert unlock
+        raise SimulatedCrash
+
+    with monkeypatch.context() as patch:
+        patch.setattr(launch.Scratch, "clean", crash_before_clean)
+        with pytest.raises(SimulatedCrash):
+            execute(approved, patch, case, zero_turn=(case == "zero"))
+    state = auth.inspect_launch(store, launch_id)
+    scratch = launch.Scratch(pin, state["attempt_id"])
+    assert scratch.lock.is_file() and scratch.token.is_file() and scratch.wrap.is_file()
+    return state, scratch
+
+
+@pytest.mark.parametrize("case,final,actual", [("zero", "cancelled", 0), ("normal", "closed", 1)])
+def test_owner_recovery_after_settlement_is_idempotent(approved, monkeypatch, case, final, actual):
+    store, clock, launch_id, path, pin, _ = approved
+    previous, scratch = leave_settled_files(approved, monkeypatch, case)
+    assert previous["state"] == final and previous["actual"] == actual
+    # Cleanup remains possible after the exact original registration expires.
+    monkeypatch.setattr(launch, "now_ms", lambda: pin["expires_at_ms"] + 1)
+    monkeypatch.setattr(AppServer, "__init__", lambda *args, **kwargs: pytest.fail("Native process started"))
+    with SqliteStore(store.path, clock_fn=clock) as restarted:
+        assert launch.cleanup(restarted, path, launch_id) == {"state": final, "reason": "local_scratch_cleaned"}
+        assert launch.cleanup(restarted, path, launch_id) == {
+            "state": final, "reason": "local_scratch_already_clean",
+        }
+    assert not scratch.lock.exists() and not scratch.root.exists()
+    assert auth.inspect_launch(store, launch_id) == previous
+
+
+@pytest.mark.parametrize("changed", ["lock", "missing_lock", "registration", "unexpected_file"])
+def test_owner_recovery_preserves_unproven_local_state(approved, monkeypatch, changed):
+    store, _, launch_id, path, _, _ = approved
+    previous, scratch = leave_settled_files(approved, monkeypatch)
+    before = {item.name: item.read_bytes() for item in (scratch.token, scratch.wrap)}
+    if changed == "lock":
+        scratch.lock.write_bytes(b"another-attempt\n")
+        reason = "local_writer_changed"
+    elif changed == "missing_lock":
+        scratch.lock.unlink()
+        reason = "local_writer_unproven"
+    elif changed == "registration":
+        raw = json.loads(path.read_text(encoding="ascii"))
+        raw["expires_at_ms"] += 1
+        path.write_text(json.dumps(raw), encoding="ascii")
+        reason = "approval_registration_mismatch"
+    else:
+        sentinel = scratch.temporary / "unowned"
+        sentinel.write_bytes(b"keep")
+        assert launch.cleanup(store, path, launch_id) == {
+            "state": "cancelled", "reason": "local_scratch_cleanup_pending",
+        }
+        assert sentinel.read_bytes() == b"keep"
+        reason = None
+    if reason:
+        with pytest.raises(Hold, match=reason):
+            launch.cleanup(store, path, launch_id)
+    if changed == "lock":
+        assert scratch.lock.read_bytes() == b"another-attempt\n"
+    elif changed != "missing_lock":
+        assert scratch.lock.read_bytes() == (scratch.attempt + "\n").encode("ascii")
+    assert {item.name: item.read_bytes() for item in (scratch.token, scratch.wrap)} == before
+    assert auth.inspect_launch(store, launch_id) == previous
+
+
+def test_owner_recovery_refuses_link_and_keeps_original_file(approved, monkeypatch):
+    store, _, launch_id, path, _, _ = approved
+    _, scratch = leave_settled_files(approved, monkeypatch)
+    relocated = scratch.root.parent / "unrelated"
+    private_file(relocated, b"never delete")
+    scratch.token.unlink()
+    try:
+        scratch.token.symlink_to(relocated)
+    except OSError:
+        pytest.skip("Creating symlinks requires local permission")
+    with pytest.raises(launch.EnrollmentFileError):
+        launch.cleanup(store, path, launch_id)
+    assert scratch.token.is_symlink() and scratch.lock.is_file()
+    assert relocated.read_bytes() == b"never delete"
+
+
+@pytest.mark.parametrize("state", ["held", "dispatching", "cancelled_before_dispatch"])
+def test_cleanup_never_recovers_unproven_writer_or_crash_gap(approved, monkeypatch, state):
+    store, _, launch_id, path, pin, _ = approved
+    if state == "held":
+        result, _ = execute(approved, monkeypatch, "create_lost")
+        assert result["state"] == "held"
+        current = auth.inspect_launch(store, launch_id)
+        scratch = launch.Scratch(pin, current["attempt_id"])
+    else:
+        current = auth.inspect_launch(store, launch_id)
+        admitted = auth.admit(store, launch_id, current["policy"], available_ram_mb=4096, capable=True)
+        scratch = launch.Scratch(pin, admitted["attempt_id"])
+        scratch.stage(pin, admitted["token"], admitted["me"])
+        if state == "dispatching":
+            auth.begin_dispatch(store, launch_id, admitted["attempt_id"])
+            # Simulate an external process crash before a closure proof exists.
+            assert launch.run(store, path, launch_id) == {"state": state, "reason": "already_handled"}
+        else:
+            # A separate owner can cancel while the dispatcher's stage is live.
+            assert auth.cancel_local(store, launch_id)["state"] == "cancelled"
+    with pytest.raises(Hold, match="local_cleanup_closure_unproven"):
+        launch.cleanup(store, path, launch_id)
+    assert scratch.lock.read_bytes() == (scratch.attempt + "\n").encode("ascii")
+    if state != "held":
+        assert scratch.token.is_file() and scratch.wrap.is_file()
+
+
+
+def test_owner_recovery_refuses_hardlink_and_keeps_original_file(approved, monkeypatch):
+    store, _, launch_id, path, _, _ = approved
+    _, scratch = leave_settled_files(approved, monkeypatch)
+    other = scratch.root.parent / "unrelated"
+    private_file(other, b"keep")
+    scratch.token.unlink()
+    os.link(other, scratch.token)
+    assert launch.cleanup(store, path, launch_id) == {
+        "state": "cancelled", "reason": "local_scratch_cleanup_pending",
+    }
+    assert scratch.token.samefile(other)
+    assert scratch.lock.is_file() and other.read_bytes() == b"keep"
+
+
+def test_factory_failure_with_no_owned_closure_stays_held(approved):
+    store, _, launch_id, path, pin, _ = approved
+
+    def lost_writer(*args, **kwargs):
+        raise OSError("synthetic writer disappeared before returning its handle")
+
+    assert launch.run(store, path, launch_id, transport_factory=lost_writer, available_ram=lambda: 4096) == {
+        "state": "held", "reason": "native_writer_closure_unproven",
+    }
+    state = auth.inspect_launch(store, launch_id)
+    scratch = launch.Scratch(pin, state["attempt_id"])
+    assert state["thread_id"] is None and "actual" not in state
+    assert scratch.lock.is_file() and scratch.token.is_file() and scratch.wrap.is_file()

@@ -50,23 +50,28 @@ def _same_tree(first, second):
     return first == second or first in second.parents or second in first.parents
 
 
+def _private_roots(cfg, registration):
+    home, scratch = Path(cfg["home"]), Path(cfg["scratch"])
+    for root in (home, scratch):
+        if not root.is_absolute() or root.resolve(strict=True) != root:
+            raise Hold("local_path_mismatch")
+        require_private(root, directory=True)
+    if (_same_tree(home, scratch) or home in registration.parents or scratch in registration.parents
+            or any(_same_tree(root, Path(cfg[name])) for root in (home, scratch) for name in ("cli", "python"))):
+        raise Hold("local_paths_overlap")
+
+
 def _paths(cfg, registration):
-    for name in ("cli", "python", "home", "scratch"):
+    _private_roots(cfg, registration)
+    for name in ("cli", "python"):
         path = Path(cfg[name])
         if not path.is_absolute() or path.parent.resolve(strict=True) != path.parent:
             raise Hold("local_path_mismatch")
         if name != "python" and path.resolve(strict=True) != path:
             raise Hold("local_path_mismatch")
-    home, scratch = Path(cfg["home"]), Path(cfg["scratch"])
-    require_private(home, directory=True)
-    require_private(scratch, directory=True)
-    if (_same_tree(home, scratch) or home in registration.parents or scratch in registration.parents
-            or any(_same_tree(root, Path(cfg[name])) for root in (home, scratch) for name in ("cli", "python"))):
-        raise Hold("local_paths_overlap")
-    for name in ("cli", "python"):
-        path = Path(cfg[name])
         if not path.is_file() or not os.access(path, os.X_OK) or _digest(path) != cfg[name + "_sha256"]:
             raise Hold("local_binary_mismatch")
+    home = Path(cfg["home"])
     for name in ("AGENTS.md", "AGENTS.override.md", "hooks.json", "plugins", "skills"):
         if os.path.lexists(home / name):
             raise Hold("local_home_not_isolated")
@@ -82,16 +87,23 @@ def _paths(cfg, registration):
     return config
 
 
-def registration(path):
+def _registration_file(path):
     if not path.is_absolute() or path.resolve(strict=True) != path:
         raise Hold("local_path_mismatch")
     cfg = read_private_json(path)
     if cfg.get("enabled") is not True:
         raise Hold("disabled")
     if (set(cfg) != _REGISTRATION or type(cfg["allow_inference"]) is not bool
-            or type(cfg["expires_at_ms"]) is not int or cfg["expires_at_ms"] <= now_ms()
+            or type(cfg["expires_at_ms"]) is not int or cfg["expires_at_ms"] <= 0
             or any(not isinstance(cfg[key], str) or not cfg[key].strip() for key in _REGISTRATION
                    - {"enabled", "allow_inference", "expires_at_ms"})):
+        raise Hold("invalid_registration")
+    return cfg | {"generation": hashlib.sha256(wire_json(cfg).encode("ascii")).hexdigest()}
+
+
+def registration(path):
+    cfg = _registration_file(path)
+    if cfg["expires_at_ms"] <= now_ms():
         raise Hold("invalid_registration")
     gateway = re.fullmatch(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})", cfg["gateway"])
     if (not gateway or int(gateway[1]) > 65535 or cfg["plan"] not in _PAID_PLANS
@@ -110,8 +122,7 @@ def registration(path):
     }
     if tomllib.loads(config_path.read_text(encoding="utf-8")) != base_config:
         raise Hold("local_config_mismatch")
-    generation = hashlib.sha256(wire_json(cfg).encode("ascii")).hexdigest()
-    return cfg | {"generation": generation, "base_config": base_config, "config_path": str(config_path)}
+    return cfg | {"base_config": base_config, "config_path": str(config_path)}
 
 
 def _ram_mib():
@@ -175,25 +186,49 @@ class Scratch:
             },
         }
 
+    def _owned_lock(self):
+        require_private(self.lock)
+        expected = (self.attempt + "\n").encode("ascii")
+        info = self.lock.lstat()
+        with self.lock.open("rb") as stream:
+            if (info.st_nlink != 1 or not os.path.samestat(info, os.fstat(stream.fileno()))
+                    or stream.read(len(expected) + 1) != expected):
+                raise Hold("local_writer_changed")
+        return info
+
     def clean(self, *, unlock):
-        clean = True
-        if self.root_owned:
+        if not self.lock_owned:
+            return True
+        lock_info = self._owned_lock()
+        if self.root_owned and os.path.lexists(self.root):
             require_private(self.root, directory=True)
-            for path in (self.token, self.wrap):
-                path.unlink(missing_ok=True)
-            for path in (self.workspace, self.temporary, self.root):
-                try:
+            expected_files = {self.token, self.wrap}
+            expected_dirs = {self.workspace, self.temporary}
+            entries = list(self.root.iterdir())
+            for path in entries:
+                if path in expected_files:
+                    require_private(path)
+                    if path.lstat().st_nlink != 1:
+                        return False
+                elif path in expected_dirs:
+                    require_private(path, directory=True)
+                    if any(path.iterdir()):
+                        return False
+                else:
+                    return False
+            if not os.path.samestat(lock_info, self._owned_lock()):
+                raise Hold("local_writer_changed")
+            for path in entries:
+                if path in expected_dirs:
                     path.rmdir()
-                except FileNotFoundError:
-                    continue
-                except OSError:
-                    clean = False
-        if unlock and self.lock_owned:
-            require_private(self.lock)
-            if self.lock.read_text(encoding="ascii") != self.attempt + "\n":
+                else:
+                    path.unlink()
+            self.root.rmdir()
+        if unlock:
+            if not os.path.samestat(lock_info, self._owned_lock()):
                 raise Hold("local_writer_changed")
             self.lock.unlink()
-        return clean
+        return True
 
 
 def _check_policy(candidate, cfg):
@@ -269,7 +304,7 @@ def run(store, path, launch_id, *, zero_turn=True, transport_factory=AppServer, 
     args = store, launch_id, attempt_id
     scratch = Scratch(cfg, attempt_id)
     transport = native = None
-    entered = proven_empty = hint_entered = False
+    process_entered = create_entered = proven_empty = hint_entered = False
     actual = None
     reason = "zero_turn_proven" if zero_turn else "native_activity_closed"
     try:
@@ -280,7 +315,7 @@ def run(store, path, launch_id, *, zero_turn=True, transport_factory=AppServer, 
         _authority_guard(*args, None, cfg, path)
         if time.monotonic() >= deadline:
             raise Hold("local_deadline")
-        entered = True
+        process_entered = True
         transport = transport_factory(
             cfg["cli"], cwd=scratch.workspace, deadline=deadline,
             env={"CODEX_HOME": cfg["home"], "HOME": cfg["home"], "TMPDIR": str(scratch.temporary),
@@ -289,6 +324,7 @@ def run(store, path, launch_id, *, zero_turn=True, transport_factory=AppServer, 
         native = NativeChild(transport, cfg, scratch.workspace)
         native.preflight()
         _authority_guard(*args, None, cfg, path)
+        create_entered = True
         started = native.create(mcp)
         authority.record_thread(*args, native.thread_id)
         native.check_start(started)
@@ -330,35 +366,62 @@ def run(store, path, launch_id, *, zero_turn=True, transport_factory=AppServer, 
     except _RUNTIME_ERRORS as exc:
         reason = str(exc) if isinstance(exc, Hold) else "launch_guard_failed"
     finally:
-        # Even a local interrupt must revoke the attempt or leave a durable
-        # dispatch hold. Never infer a retry right from missing native replies.
-        if not entered:
-            authority.abort(*args)
-            stopped = True
-            unlock = True
-        else:
-            if reason != "zero_turn_proven" and proven_empty and not hint_entered:
-                actual = 0
-            try:
-                if actual is None:
-                    authority.hold(*args)
-            finally:
-                try:
-                    stopped = transport is not None and transport.stop()
-                except (OSError, subprocess.SubprocessError):
-                    stopped = False
-            unlock = stopped and actual is not None
-            if unlock:
-                authority.close_launch(*args, native.thread_id, actual=actual)
-            else:
+        if proven_empty and not hint_entered:
+            actual = 0
+        hold_before_stop = create_entered and actual is None
+        try:
+            if hold_before_stop:
                 authority.hold(*args)
-                if actual is not None:
-                    reason = "native_writer_closure_unproven"
+        finally:
+            # Process startup and read-only preflight cannot create a thread.
+            # If startup may have entered, require affirmative owned closure
+            # before treating a failure before thread/start as zero use.
+            stopped = not process_entered
+            if not stopped and transport is not None:
+                try:
+                    stopped = transport.stop() is True
+                except (Hold, OSError, subprocess.SubprocessError):
+                    stopped = False
+        unlock = False
+        if not stopped:
+            if not hold_before_stop:
+                authority.hold(*args)
+            reason = "native_writer_closure_unproven"
+        elif not create_entered:
+            authority.abort(*args)
+            unlock = True
+        elif actual is not None:
+            authority.close_launch(*args, native.thread_id, actual=actual)
+            unlock = True
         if stopped:
-            if not scratch.clean(unlock=unlock):
-                reason = "local_scratch_cleanup_pending"
+            with store._transaction(write=True):
+                if not scratch.clean(unlock=unlock):
+                    reason = "local_scratch_cleanup_pending"
     state = authority.inspect_launch(store, launch_id)["state"]
     return {"state": state, "reason": reason}
+
+
+def cleanup(store, path, launch_id):
+    """Recover the local files of an already settled, previously dispatched writer."""
+    candidate = authority.inspect_launch(store, launch_id)
+    if (candidate["state"] not in {"cancelled", "closed"} or candidate.get("dispatched") is not True
+            or type(candidate.get("actual")) is not int or candidate["actual"] not in {0, 1}):
+        raise Hold("local_cleanup_closure_unproven")
+    cfg = _registration_file(path)
+    _check_policy(candidate, cfg)
+    _private_roots(cfg, path)
+    scratch = Scratch(cfg, candidate["attempt_id"])
+    # The same SQLite authority serializes live cleanup and owner recovery.
+    # A different launch cannot acquire the home lock until this lock is removed.
+    with store._transaction(write=True):
+        if not os.path.lexists(scratch.lock):
+            if os.path.lexists(scratch.root):
+                raise Hold("local_writer_unproven")
+            return {"state": candidate["state"], "reason": "local_scratch_already_clean"}
+        scratch.lock_owned = scratch.root_owned = True
+        if not scratch.clean(unlock=True):
+            return {"state": candidate["state"], "reason": "local_scratch_cleanup_pending"}
+    return {"state": candidate["state"], "reason": "local_scratch_cleaned"}
 
 
 def main(argv=None):
@@ -367,6 +430,7 @@ def main(argv=None):
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--generation", action="store_true", help="Read local pin only, without starting Codex")
     mode.add_argument("--zero-turn", action="store_true", help="Prove me and empty pickup without opening assignment")
+    mode.add_argument("--cleanup", action="store_true", help="Clean files of an already settled attempt")
     mode.add_argument("--run", action="store_true", help="Run only after the native tool gate is qualified")
     parser.add_argument("--db", type=Path)
     parser.add_argument("--launch-id")
@@ -380,9 +444,14 @@ def main(argv=None):
         require_private(args.db.parent, directory=True)
         require_private(args.db)
         with SqliteStore(args.db, init_schema=False) as store:
-            result = run(store, args.registration, args.launch_id, zero_turn=args.zero_turn)
+            if args.cleanup:
+                result = cleanup(store, args.registration, args.launch_id)
+            else:
+                result = run(store, args.registration, args.launch_id, zero_turn=args.zero_turn)
         print(json.dumps(result))
-        return 0 if result["reason"] in {"zero_turn_proven", "native_activity_closed"} else 1
+        return 0 if result["reason"] in {
+            "zero_turn_proven", "native_activity_closed", "local_scratch_cleaned", "local_scratch_already_clean",
+        } else 1
     except (*_RUNTIME_ERRORS, subprocess.SubprocessError, ImportError, KeyboardInterrupt) as exc:
         print(json.dumps({"state": "blocked", "reason": str(exc) if isinstance(exc, Hold) else "launch_guard_failed"}))
         return 1

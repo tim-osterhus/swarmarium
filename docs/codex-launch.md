@@ -102,4 +102,17 @@ The command reports `zero_turn_proven` only after the one exact thread reports t
 
 A lost creation response, unknown writer or unverified usage stays held with its original reservation. The execution grant is revoked. A persisted attempt never starts another thread or sends the pickup hint again. If the writer is still present or settlement is uncertain, keep the attempt’s private lock and reconcile only the exact owned target. The CLI intentionally does not resume ephemeral threads from a later process. It performs no title-based lookup and has no automatic fallback. After a proven closure, or a refusal before dispatch, an owner may explicitly choose a currently enrolled thread through the existing authorization and activation path.
 
+A refusal before `thread/start` settles at zero and releases the lease once the runner confirms closure of its own process group. If the writer may still be present, the launch stays held and keeps its reservation and lock. A missing creation reply is also held, even after the local process exits.
+
+## Recover local files after settlement
+
+If the runner stopped after settlement but before deleting its local files, explicitly recover the same launch with the exact original private registration. Its generation and paths must still match the approval. The original registration may be expired.
+
+```sh
+python -m swarmarium.codex_launch --registration /absolute/registration.json \
+  --db /absolute/authority.db --launch-id SETTLED_LAUNCH_ID --cleanup
+```
+
+Recovery checks the recorded settlement for a previously dispatched attempt and the exact attempt ID in the private home lock. It removes the attempt's credential files and empty scratch directories. Recovery refuses a changed or missing lock when scratch remains, links, unexpected files, and attempts without proven closure. It starts no Codex process and leaves the work order and recorded usage untouched. Running the command again after successful cleanup reports `local_scratch_already_clean`. A terminal cancellation before dispatch may still overlap staging, so it cannot authorize this recovery.
+
 For offline verification from a source checkout with development dependencies, run `python -B -m pytest -p no:cacheprovider tests/test_codex_launch.py`. The tests use deterministic native replies and actual enrolled SQLite transitions, including scoped calls, cancellation and independent review. They never start Codex. A passing offline test does not qualify a native build or funded account.
