@@ -155,10 +155,35 @@ class Scratch:
         self.wrap = self.root / "worker.wrap"
         self.lock_owned = self.root_owned = False
 
+    def _create_lock(self):
+        payload = (self.attempt + "\n").encode("ascii")
+        created = None
+        try:
+            with open_new_private_file(self.lock) as stream:
+                created = os.fstat(stream.fileno())
+                write_durable(stream, payload)
+        except (OSError, EnrollmentFileError):
+            if created is not None:
+                # Close the exclusive handle before checking/removing its own
+                # incomplete lock. A replacement or foreign contents stay put.
+                try:
+                    require_private(self.lock)
+                    with self.lock.open("rb") as stream:
+                        current = os.fstat(stream.fileno())
+                        ours = (current.st_nlink == 1 and os.path.samestat(created, current)
+                                and payload.startswith(stream.read(len(payload) + 1)))
+                    if ours:
+                        latest = self.lock.lstat()
+                        if (os.path.samestat(current, latest) and latest.st_nlink == 1
+                                and latest.st_size == current.st_size and latest.st_mtime_ns == current.st_mtime_ns):
+                            self.lock.unlink()
+                except (OSError, EnrollmentFileError):
+                    pass
+            raise
+        self.lock_owned = True
+
     def stage(self, cfg, grant, scope):
-        with open_new_private_file(self.lock) as stream:
-            self.lock_owned = True
-            write_durable(stream, (self.attempt + "\n").encode("ascii"))
+        self._create_lock()
         make_private_directory(self.root)
         self.root_owned = True
         make_private_directory(self.workspace)

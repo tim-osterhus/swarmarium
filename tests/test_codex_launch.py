@@ -1,5 +1,6 @@
 """Deterministic native transcripts against the real enrolled SQLite authority."""
 
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -597,3 +598,60 @@ def test_factory_failure_with_no_owned_closure_stays_held(approved):
     scratch = launch.Scratch(pin, state["attempt_id"])
     assert state["thread_id"] is None and "actual" not in state
     assert scratch.lock.is_file() and scratch.token.is_file() and scratch.wrap.is_file()
+
+
+
+@pytest.mark.parametrize("error", [OSError, launch.EnrollmentFileError])
+def test_initial_lock_write_failure_releases_own_incomplete_lock(approved, monkeypatch, error):
+    store, _, launch_id, _, pin, _ = approved
+
+    def fail_write(stream, payload):
+        if error is OSError:
+            stream.write(payload[:4])
+        raise error("synthetic lock write failure")
+
+    monkeypatch.setattr(launch, "write_durable", fail_write)
+    result, transcript = execute(approved, monkeypatch, "zero")
+    assert result == {"state": "cancelled", "reason": "launch_guard_failed"}
+    assert transcript.calls == []
+    state = auth.inspect_launch(store, launch_id)
+    assert state["actual"] == 0 and state["thread_id"] is None
+    assert not launch.Scratch(pin, state["attempt_id"]).lock.exists()
+
+
+
+@pytest.mark.parametrize("replace_inode", [False, True])
+def test_failed_initial_write_preserves_changed_lock(approved, monkeypatch, replace_inode):
+    store, _, launch_id, _, pin, _ = approved
+    foreign = b"another-attempt\n"
+
+    @contextmanager
+    def exchange(path):
+        try:
+            with open_new_private_file(path) as stream:
+                yield stream
+        except OSError:
+            if replace_inode:
+                # Preserve the old inode and create a replacement with the
+                # same bytes. Content alone cannot establish ownership.
+                old = path.with_name("initial-writer")
+                path.rename(old)
+                private_file(path, old.read_bytes())
+            raise
+
+    def fail_write(stream, payload):
+        stream.write(payload[:4] if replace_inode else foreign)
+        raise OSError("synthetic lock write failure")
+
+    monkeypatch.setattr(launch, "open_new_private_file", exchange)
+    monkeypatch.setattr(launch, "write_durable", fail_write)
+    result, transcript = execute(approved, monkeypatch, "zero")
+    assert result == {"state": "cancelled", "reason": "launch_guard_failed"}
+    assert transcript.calls == []
+    state = auth.inspect_launch(store, launch_id)
+    scratch = launch.Scratch(pin, state["attempt_id"])
+    if replace_inode:
+        assert scratch.lock.read_bytes() == state["attempt_id"][:4].encode("ascii")
+        assert not scratch.lock.samefile(scratch.lock.with_name("initial-writer"))
+    else:
+        assert scratch.lock.read_bytes() == foreign
