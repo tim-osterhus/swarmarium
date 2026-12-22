@@ -5,6 +5,7 @@ Start with a private project and test data. The [first run](quickstart.md) needs
 | Goal | Read |
 | --- | --- |
 | Make, deliver and verify a file | [First handoff](first-handoff.md) |
+| Try the optional 0.3.0 candidate | [T3 Code on a trusted host](t3.md) |
 | Manage the authority and backups | [Owner setup](owner-setup.md) |
 | Connect a separate device | [Participant onboarding](peer-onboarding.md) |
 | Find commands or fix a failed check | [CLI reference](cli-reference.md) · [Troubleshooting](troubleshooting.md) |
