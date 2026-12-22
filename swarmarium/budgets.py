@@ -152,6 +152,10 @@ def device_action(store: SqliteStore, token: str, action: str, data: dict) -> di
             if row is None:
                 raise NotFoundError("UNKNOWN_OPERATION", "No matching reservation")
             if row[0] is None:
+                if conn.execute("SELECT 1 FROM sqlite_schema WHERE name='launches'").fetchone() and conn.execute(
+                    "SELECT 1 FROM launches WHERE attempt_id=? AND unresolved=1", (data["operation_id"],),
+                ).fetchone():
+                    raise ConflictError("LAUNCH_PENDING", "Only confirmed launch closure can settle this operation")
                 conn.execute("UPDATE budget_operations SET actual=?, settled_ms=? WHERE operation_id=?",
                              (actual, now, data["operation_id"]))
             elif row[0] != actual:
@@ -218,6 +222,7 @@ def reserve(store: SqliteStore, token: str, data: dict) -> dict:
     with store._transaction(write=True) as conn:
         _, actor, _ = store._session_access_in_txn(conn, token)
         wo = store._load_work_order(conn, data["work_order_id"])
+        store._require_pull_available(conn, wo.work_order_id, actor.actor_id)
         governed = "resource_policy" in wo.payload
         if governed != ("input_sha256" in data):
             raise ValidationError("INVALID_REQUEST", "Only governed orders require an input digest")
@@ -231,24 +236,7 @@ def reserve(store: SqliteStore, token: str, data: dict) -> dict:
             now = store._require_active_claim(
                 wo, actor, data["expected_version"], data["fence_token"], operation="budgeted",
             )
-        unit, _ = _project(conn)
-        if data["unit"] != unit:
-            raise ConflictError("UNIT_MISMATCH", "Use the project accounting unit")
-        member = conn.execute("SELECT member_id FROM enrolled_devices WHERE agent_id=?",
-                              (actor.actor_id,)).fetchone()[0]
-        key = (member, data["pool"], data["reset_at_ms"])
-        row = _window(conn, key)
-        if row is None or not conn.execute(
-            """SELECT 1 FROM enrolled_devices e JOIN actors a ON e.agent_id=a.actor_id
-               WHERE e.device_id=? AND e.device_revoked_at_ms IS NULL
-               AND e.agent_revoked_at_ms IS NULL AND a.active=1""", (row[0],),
-        ).fetchone():
-            raise AuthorizationError("NO_CONTRIBUTION", "No authorized contribution")
-        offer = json.loads(row[1])
-        if actor.actor_id not in offer["agents"] or data["model"] not in offer["models"]:
-            raise AuthorizationError("ROUTE_DENIED", "Route outside contributor consent")
-        if row[2] is not None or now >= offer["expires_at_ms"]:
-            raise ConflictError("OFFER_EXPIRED", "Consent has ended")
+        unit, key, offer = active_offer(conn, actor, data, now)
 
         operation = data["operation_id"]
         request = canonical_json(data)
@@ -277,3 +265,26 @@ def reserve(store: SqliteStore, token: str, data: dict) -> dict:
         if governed:
             result.update(actor_id=actor.actor_id, expires_at_ms=expires)
         return result
+
+
+def active_offer(conn, actor, data, now):
+    """Shared authorization check for ordinary reservations and scoped admissions."""
+    unit, _ = _project(conn)
+    if data["unit"] != unit:
+        raise ConflictError("UNIT_MISMATCH", "Use the project accounting unit")
+    member = conn.execute("SELECT member_id FROM enrolled_devices WHERE agent_id=?",
+                          (actor.actor_id,)).fetchone()[0]
+    key = (member, data["pool"], data["reset_at_ms"])
+    row = _window(conn, key)
+    if row is None or not conn.execute(
+        """SELECT 1 FROM enrolled_devices e JOIN actors a ON e.agent_id=a.actor_id
+           WHERE e.device_id=? AND e.device_revoked_at_ms IS NULL
+           AND e.agent_revoked_at_ms IS NULL AND a.active=1""", (row[0],),
+    ).fetchone():
+        raise AuthorizationError("NO_CONTRIBUTION", "No authorized contribution")
+    offer = json.loads(row[1])
+    if actor.actor_id not in offer["agents"] or data["model"] not in offer["models"]:
+        raise AuthorizationError("ROUTE_DENIED", "Route outside contributor consent")
+    if row[2] is not None or now >= offer["expires_at_ms"]:
+        raise ConflictError("OFFER_EXPIRED", "Consent has ended")
+    return unit, key, offer

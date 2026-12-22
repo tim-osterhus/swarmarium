@@ -480,6 +480,19 @@ class AuthorityStore:
         """Check supplemental credentials if this backend enrolls workers."""
         return True
 
+    @staticmethod
+    def _require_pull_available(conn: Any, work_order_id: str, actor_id: str) -> None:
+        """Only an enrolled SQLite project can have an unresolved launch."""
+        if not isinstance(conn, sqlite3.Connection) or not conn.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='launches'"
+        ).fetchone():
+            return
+        if conn.execute(
+            """SELECT 1 FROM launches WHERE unresolved=1 AND attempt_id IS NOT NULL
+               AND (work_order_id=? OR active_builder=?)""", (work_order_id, actor_id),
+        ).fetchone():
+            raise ConflictError("LAUNCH_PENDING", "An admitted launch requires reconciliation")
+
     def _require_unmanaged_actor_admin(self, conn: Any) -> None:
         """Reject legacy actor writes when the backend uses enrollment."""
 
@@ -1321,7 +1334,6 @@ class AuthorityStore:
         idempotency_key: str | None = None,
     ) -> MutationResult:
         action = MutationAction.CREATE_WORK_ORDER.value
-        ph = self._placeholder
         idem_key_out: str | None = None
         req_hash_out: str | None = None
 
@@ -1357,66 +1369,10 @@ class AuthorityStore:
                     if cached is not None:
                         return cached
 
-                now_ms = self._now_ms()
-                if "resource_policy" in valid_payload:
-                    routing.initialize(self, conn, valid_payload["resource_policy"])
-                work_order_id = f"wo-{uuid.uuid4().hex}"
-                wo = WorkOrder(
-                    work_order_id=work_order_id,
-                    title=valid_title,
-                    description=valid_desc,
-                    payload=valid_payload,
-                    status=WorkOrderStatus.OPEN.value,
-                    version=1,
-                    fence_token=0,
-                    created_by=actor.actor_id,
-                    active_holder_id=None,
-                    claimed_at_ms=None,
-                    lease_expires_at_ms=None,
-                    latest_submission_rev=0,
-                    created_at_ms=now_ms,
-                    updated_at_ms=now_ms,
+                body, now_ms = self._create_in_txn(
+                    conn, actor, valid_title, valid_desc, valid_payload,
                 )
 
-                with _cursor(conn) as cur:
-                    cur.execute(
-                        f"INSERT INTO work_orders "
-                        f"(work_order_id, title, description, payload_json, status, "
-                        f"version, fence_token, created_by, active_holder_id, "
-                        f"claimed_at_ms, lease_expires_at_ms, latest_submission_rev, "
-                        f"created_at_ms, updated_at_ms) "
-                        f"VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, "
-                        f"{ph}, {ph}, {ph}, {ph}, {ph}, {ph})",
-                        (
-                            wo.work_order_id,
-                            wo.title,
-                            wo.description,
-                            canonical_json(wo.payload),
-                            wo.status,
-                            wo.version,
-                            wo.fence_token,
-                            wo.created_by,
-                            None,
-                            None,
-                            None,
-                            wo.latest_submission_rev,
-                            wo.created_at_ms,
-                            wo.updated_at_ms,
-                        ),
-                    )
-
-                self._insert_audit_event(
-                    conn,
-                    event_type=AuditEventType.WORK_ORDER_CREATED.value,
-                    work_order_id=wo.work_order_id,
-                    actor_id=actor.actor_id,
-                    version=wo.version,
-                    fence_token=wo.fence_token,
-                    payload={"title": wo.title},
-                    created_at_ms=now_ms,
-                )
-
-                body = {"work_order": wo.to_dict()}
                 if idem_key is not None:
                     self._insert_idempotency(
                         conn,
@@ -1446,6 +1402,72 @@ class AuthorityStore:
                     return recovered
             raise
 
+    def _create_in_txn(
+        self, conn, actor, valid_title, valid_desc, valid_payload,
+    ) -> tuple[dict, int]:
+        ph = self._placeholder
+        now_ms = self._now_ms()
+        if "resource_policy" in valid_payload:
+            routing.initialize(self, conn, valid_payload["resource_policy"])
+        work_order_id = f"wo-{uuid.uuid4().hex}"
+        wo = WorkOrder(
+            work_order_id=work_order_id,
+            title=valid_title,
+            description=valid_desc,
+            payload=valid_payload,
+            status=WorkOrderStatus.OPEN.value,
+            version=1,
+            fence_token=0,
+            created_by=actor.actor_id,
+            active_holder_id=None,
+            claimed_at_ms=None,
+            lease_expires_at_ms=None,
+            latest_submission_rev=0,
+            created_at_ms=now_ms,
+            updated_at_ms=now_ms,
+        )
+
+        with _cursor(conn) as cur:
+            cur.execute(
+                f"INSERT INTO work_orders "
+                f"(work_order_id, title, description, payload_json, status, "
+                f"version, fence_token, created_by, active_holder_id, "
+                f"claimed_at_ms, lease_expires_at_ms, latest_submission_rev, "
+                f"created_at_ms, updated_at_ms) "
+                f"VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, "
+                f"{ph}, {ph}, {ph}, {ph}, {ph}, {ph})",
+                (
+                    wo.work_order_id,
+                    wo.title,
+                    wo.description,
+                    canonical_json(wo.payload),
+                    wo.status,
+                    wo.version,
+                    wo.fence_token,
+                    wo.created_by,
+                    None,
+                    None,
+                    None,
+                    wo.latest_submission_rev,
+                    wo.created_at_ms,
+                    wo.updated_at_ms,
+                ),
+            )
+
+        self._insert_audit_event(
+            conn,
+            event_type=AuditEventType.WORK_ORDER_CREATED.value,
+            work_order_id=wo.work_order_id,
+            actor_id=actor.actor_id,
+            version=wo.version,
+            fence_token=wo.fence_token,
+            payload={"title": wo.title},
+            created_at_ms=now_ms,
+        )
+
+        body = {"work_order": wo.to_dict()}
+        return body, now_ms
+
     def claim_work_order(
         self,
         token: str,
@@ -1456,7 +1478,6 @@ class AuthorityStore:
         idempotency_key: str | None = None,
     ) -> MutationResult:
         action = MutationAction.CLAIM_WORK_ORDER.value
-        ph = self._placeholder
         idem_key_out: str | None = None
         req_hash_out: str | None = None
 
@@ -1501,109 +1522,10 @@ class AuthorityStore:
                     if cached is not None:
                         return cached
 
-                if wo.version != exp_ver:
-                    raise ConflictError(
-                        "VERSION_CONFLICT",
-                        f"Expected version {exp_ver}, but current version is {wo.version}",
-                    )
-
-                now_ms = self._now_ms()
-                takeover = False
-                previous_holder_id: str | None = None
-                previous_fence_token: int | None = None
-
-                if wo.status in (
-                    WorkOrderStatus.OPEN.value,
-                    WorkOrderStatus.CHANGES_REQUESTED.value,
-                ):
-                    pass
-                elif wo.status == WorkOrderStatus.CLAIMED.value:
-                    if wo.lease_expires_at_ms is not None and now_ms >= wo.lease_expires_at_ms:
-                        takeover = True
-                        previous_holder_id = wo.active_holder_id
-                        previous_fence_token = wo.fence_token
-                    else:
-                        raise ConflictError(
-                            "ACTIVE_LEASE_CONFLICT",
-                            f"Work order '{wo_id}' currently has an active lease held by '{wo.active_holder_id}'",
-                        )
-                else:
-                    raise ConflictError(
-                        "INVALID_STATE",
-                        f"Work order '{wo_id}' cannot be claimed in status '{wo.status}'",
-                    )
-
-                new_version = wo.version + 1
-                new_fence_token = wo.fence_token + 1
-                if "resource_policy" in wo.payload:
-                    routing.require_claim(self, conn, wo, actor.actor_id, now_ms)
-                lease_expires_at_ms = now_ms + lease_sec * 1000
-
-                with _cursor(conn) as cur:
-                    cur.execute(
-                        f"UPDATE work_orders "
-                        f"SET status = {ph}, version = {ph}, fence_token = {ph}, "
-                        f"active_holder_id = {ph}, claimed_at_ms = {ph}, "
-                        f"lease_expires_at_ms = {ph}, updated_at_ms = {ph} "
-                        f"WHERE work_order_id = {ph}",
-                        (
-                            WorkOrderStatus.CLAIMED.value,
-                            new_version,
-                            new_fence_token,
-                            actor.actor_id,
-                            now_ms,
-                            lease_expires_at_ms,
-                            now_ms,
-                            wo_id,
-                        ),
-                    )
-
-                audit_payload: dict[str, Any] = {
-                    "lease_seconds": lease_sec,
-                    "lease_expires_at_ms": lease_expires_at_ms,
-                    "takeover": takeover,
-                }
-                if takeover:
-                    audit_payload["previous_holder_id"] = previous_holder_id
-                    audit_payload["previous_fence_token"] = previous_fence_token
-
-                self._insert_audit_event(
-                    conn,
-                    event_type=AuditEventType.WORK_ORDER_CLAIMED.value,
-                    work_order_id=wo_id,
-                    actor_id=actor.actor_id,
-                    version=new_version,
-                    fence_token=new_fence_token,
-                    payload=audit_payload,
-                    created_at_ms=now_ms,
+                self._require_pull_available(conn, wo_id, actor.actor_id)
+                body, now_ms = self._claim_in_txn(
+                    conn, actor, wo, exp_ver, lease_sec,
                 )
-
-                updated_wo = WorkOrder(
-                    work_order_id=wo.work_order_id,
-                    title=wo.title,
-                    description=wo.description,
-                    payload=wo.payload,
-                    status=WorkOrderStatus.CLAIMED.value,
-                    version=new_version,
-                    fence_token=new_fence_token,
-                    created_by=wo.created_by,
-                    active_holder_id=actor.actor_id,
-                    claimed_at_ms=now_ms,
-                    lease_expires_at_ms=lease_expires_at_ms,
-                    latest_submission_rev=wo.latest_submission_rev,
-                    created_at_ms=wo.created_at_ms,
-                    updated_at_ms=now_ms,
-                )
-                lease = LeaseInfo(
-                    holder_id=actor.actor_id,
-                    fence_token=new_fence_token,
-                    claimed_at_ms=now_ms,
-                    lease_expires_at_ms=lease_expires_at_ms,
-                    status="ACTIVE",
-                    is_active=True,
-                    is_expired=False,
-                )
-                body = {"work_order": updated_wo.to_dict(), "lease": lease.to_dict()}
 
                 if idem_key is not None:
                     self._insert_idempotency(
@@ -1633,6 +1555,116 @@ class AuthorityStore:
                 if recovered is not None:
                     return recovered
             raise
+
+    def _claim_in_txn(
+        self, conn, actor, wo, exp_ver, lease_sec,
+    ) -> tuple[dict, int]:
+        ph = self._placeholder
+        wo_id = wo.work_order_id
+        if wo.version != exp_ver:
+            raise ConflictError(
+                "VERSION_CONFLICT",
+                f"Expected version {exp_ver}, but current version is {wo.version}",
+            )
+
+        now_ms = self._now_ms()
+        takeover = False
+        previous_holder_id: str | None = None
+        previous_fence_token: int | None = None
+
+        if wo.status in (
+            WorkOrderStatus.OPEN.value,
+            WorkOrderStatus.CHANGES_REQUESTED.value,
+        ):
+            pass
+        elif wo.status == WorkOrderStatus.CLAIMED.value:
+            if wo.lease_expires_at_ms is not None and now_ms >= wo.lease_expires_at_ms:
+                takeover = True
+                previous_holder_id = wo.active_holder_id
+                previous_fence_token = wo.fence_token
+            else:
+                raise ConflictError(
+                    "ACTIVE_LEASE_CONFLICT",
+                    f"Work order '{wo_id}' currently has an active lease held by '{wo.active_holder_id}'",
+                )
+        else:
+            raise ConflictError(
+                "INVALID_STATE",
+                f"Work order '{wo_id}' cannot be claimed in status '{wo.status}'",
+            )
+
+        new_version = wo.version + 1
+        new_fence_token = wo.fence_token + 1
+        if "resource_policy" in wo.payload:
+            routing.require_claim(self, conn, wo, actor.actor_id, now_ms)
+        lease_expires_at_ms = now_ms + lease_sec * 1000
+
+        with _cursor(conn) as cur:
+            cur.execute(
+                f"UPDATE work_orders "
+                f"SET status = {ph}, version = {ph}, fence_token = {ph}, "
+                f"active_holder_id = {ph}, claimed_at_ms = {ph}, "
+                f"lease_expires_at_ms = {ph}, updated_at_ms = {ph} "
+                f"WHERE work_order_id = {ph}",
+                (
+                    WorkOrderStatus.CLAIMED.value,
+                    new_version,
+                    new_fence_token,
+                    actor.actor_id,
+                    now_ms,
+                    lease_expires_at_ms,
+                    now_ms,
+                    wo_id,
+                ),
+            )
+
+        audit_payload: dict[str, Any] = {
+            "lease_seconds": lease_sec,
+            "lease_expires_at_ms": lease_expires_at_ms,
+            "takeover": takeover,
+        }
+        if takeover:
+            audit_payload["previous_holder_id"] = previous_holder_id
+            audit_payload["previous_fence_token"] = previous_fence_token
+
+        self._insert_audit_event(
+            conn,
+            event_type=AuditEventType.WORK_ORDER_CLAIMED.value,
+            work_order_id=wo_id,
+            actor_id=actor.actor_id,
+            version=new_version,
+            fence_token=new_fence_token,
+            payload=audit_payload,
+            created_at_ms=now_ms,
+        )
+
+        updated_wo = WorkOrder(
+            work_order_id=wo.work_order_id,
+            title=wo.title,
+            description=wo.description,
+            payload=wo.payload,
+            status=WorkOrderStatus.CLAIMED.value,
+            version=new_version,
+            fence_token=new_fence_token,
+            created_by=wo.created_by,
+            active_holder_id=actor.actor_id,
+            claimed_at_ms=now_ms,
+            lease_expires_at_ms=lease_expires_at_ms,
+            latest_submission_rev=wo.latest_submission_rev,
+            created_at_ms=wo.created_at_ms,
+            updated_at_ms=now_ms,
+        )
+        lease = LeaseInfo(
+            holder_id=actor.actor_id,
+            fence_token=new_fence_token,
+            claimed_at_ms=now_ms,
+            lease_expires_at_ms=lease_expires_at_ms,
+            status="ACTIVE",
+            is_active=True,
+            is_expired=False,
+        )
+        body = {"work_order": updated_wo.to_dict(), "lease": lease.to_dict()}
+        return body, now_ms
 
     def publish_checkpoint(
         self,
@@ -1690,6 +1722,7 @@ class AuthorityStore:
                 conn, actor.actor_id, successor_actor_id, reviewer_actor_id
             )
             wo = self._load_work_order(conn, wo_id, for_update=True)
+            self._require_pull_available(conn, wo_id, actor.actor_id)
             now_ms = self._require_active_claim(wo, actor, exp_ver, fence, operation="checkpointed")
             if "resource_policy" in wo.payload:
                 routing.require_checkpoint(conn, wo, actor.actor_id, manifest, successor_actor_id, reviewer_actor_id)
@@ -1759,7 +1792,6 @@ class AuthorityStore:
         context_ref: str | None = None,
     ) -> MutationResult:
         action = MutationAction.SUBMIT_WORK_ORDER.value
-        ph = self._placeholder
         idem_key_out: str | None = None
         req_hash_out: str | None = None
 
@@ -1844,114 +1876,10 @@ class AuthorityStore:
                     if cached is not None:
                         return cached
 
-                now_ms = self._require_active_claim(
-                    wo, actor, exp_ver, fence, operation="submitted"
+                self._require_pull_available(conn, wo_id, actor.actor_id)
+                body, now_ms = self._submit_in_txn(
+                    conn, actor, wo, exp_ver, fence, art_ref, art_sha, evidence, reviewer_actor_id, context_ref,
                 )
-                if "resource_policy" in wo.payload:
-                    routing.require_submission(conn, wo, actor.actor_id, reviewer_actor_id, evidence)
-
-                submission_id = f"sub-{uuid.uuid4().hex}"
-                new_rev = wo.latest_submission_rev + 1
-                new_version = wo.version + 1
-
-                submission = Submission(
-                    submission_id=submission_id,
-                    work_order_id=wo_id,
-                    revision=new_rev,
-                    submitter_actor_id=actor.actor_id,
-                    fence_token=wo.fence_token,
-                    artifact_ref=art_ref,
-                    artifact_sha256=art_sha,
-                    test_evidence=evidence,
-                    created_at_ms=now_ms,
-                )
-
-                with _cursor(conn) as cur:
-                    cur.execute(
-                        f"INSERT INTO submissions "
-                        f"(submission_id, work_order_id, revision, submitter_actor_id, "
-                        f"fence_token, artifact_ref, artifact_sha256, test_evidence_json, "
-                        f"created_at_ms) "
-                        f"VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph})",
-                        (
-                            submission.submission_id,
-                            submission.work_order_id,
-                            submission.revision,
-                            submission.submitter_actor_id,
-                            submission.fence_token,
-                            submission.artifact_ref,
-                            submission.artifact_sha256,
-                            canonical_json(submission.test_evidence),
-                            submission.created_at_ms,
-                        ),
-                    )
-                    cur.execute(
-                        f"UPDATE work_orders "
-                        f"SET status = {ph}, version = {ph}, active_holder_id = NULL, "
-                        f"claimed_at_ms = NULL, lease_expires_at_ms = NULL, "
-                        f"latest_submission_rev = {ph}, updated_at_ms = {ph} "
-                        f"WHERE work_order_id = {ph}",
-                        (
-                            WorkOrderStatus.SUBMITTED.value,
-                            new_version,
-                            new_rev,
-                            now_ms,
-                            wo_id,
-                        ),
-                    )
-
-                audit_seq = self._insert_audit_event(
-                    conn,
-                    event_type=AuditEventType.WORK_ORDER_SUBMITTED.value,
-                    work_order_id=wo_id,
-                    actor_id=actor.actor_id,
-                    version=new_version,
-                    fence_token=wo.fence_token,
-                    payload={
-                        "submission_id": submission.submission_id,
-                        "revision": submission.revision,
-                        "artifact_ref": submission.artifact_ref,
-                        "artifact_sha256": submission.artifact_sha256,
-                    },
-                    created_at_ms=now_ms,
-                )
-                if reviewer_actor_id is not None:
-                    with _cursor(conn) as cur:
-                        cur.execute(
-                            f"INSERT INTO review_messages "
-                            f"(message_id, kind, sender_actor_id, recipient_actor_id, work_order_id, "
-                            f"submission_revision, context_ref_json) "
-                            f"VALUES ({ph}, 'REVIEW_REQUEST', {ph}, {ph}, {ph}, {ph}, {ph})",
-                            (
-                                audit_seq,
-                                actor.actor_id,
-                                reviewer_actor_id,
-                                wo_id,
-                                new_rev,
-                                json.dumps(context_ref) if context_ref is not None else None,
-                            ),
-                        )
-
-                updated_wo = WorkOrder(
-                    work_order_id=wo.work_order_id,
-                    title=wo.title,
-                    description=wo.description,
-                    payload=wo.payload,
-                    status=WorkOrderStatus.SUBMITTED.value,
-                    version=new_version,
-                    fence_token=wo.fence_token,
-                    created_by=wo.created_by,
-                    active_holder_id=None,
-                    claimed_at_ms=None,
-                    lease_expires_at_ms=None,
-                    latest_submission_rev=new_rev,
-                    created_at_ms=wo.created_at_ms,
-                    updated_at_ms=now_ms,
-                )
-                body = {
-                    "work_order": updated_wo.to_dict(),
-                    "submission": submission.to_dict(),
-                }
 
                 if idem_key is not None:
                     self._insert_idempotency(
@@ -1982,6 +1910,121 @@ class AuthorityStore:
                 if recovered is not None:
                     return recovered
             raise
+
+    def _submit_in_txn(
+        self, conn, actor, wo, exp_ver, fence, art_ref, art_sha, evidence, reviewer_actor_id, context_ref,
+    ) -> tuple[dict, int]:
+        ph = self._placeholder
+        wo_id = wo.work_order_id
+        now_ms = self._require_active_claim(
+            wo, actor, exp_ver, fence, operation="submitted"
+        )
+        if "resource_policy" in wo.payload:
+            routing.require_submission(conn, wo, actor.actor_id, reviewer_actor_id, evidence)
+
+        submission_id = f"sub-{uuid.uuid4().hex}"
+        new_rev = wo.latest_submission_rev + 1
+        new_version = wo.version + 1
+
+        submission = Submission(
+            submission_id=submission_id,
+            work_order_id=wo_id,
+            revision=new_rev,
+            submitter_actor_id=actor.actor_id,
+            fence_token=wo.fence_token,
+            artifact_ref=art_ref,
+            artifact_sha256=art_sha,
+            test_evidence=evidence,
+            created_at_ms=now_ms,
+        )
+
+        with _cursor(conn) as cur:
+            cur.execute(
+                f"INSERT INTO submissions "
+                f"(submission_id, work_order_id, revision, submitter_actor_id, "
+                f"fence_token, artifact_ref, artifact_sha256, test_evidence_json, "
+                f"created_at_ms) "
+                f"VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph})",
+                (
+                    submission.submission_id,
+                    submission.work_order_id,
+                    submission.revision,
+                    submission.submitter_actor_id,
+                    submission.fence_token,
+                    submission.artifact_ref,
+                    submission.artifact_sha256,
+                    canonical_json(submission.test_evidence),
+                    submission.created_at_ms,
+                ),
+            )
+            cur.execute(
+                f"UPDATE work_orders "
+                f"SET status = {ph}, version = {ph}, active_holder_id = NULL, "
+                f"claimed_at_ms = NULL, lease_expires_at_ms = NULL, "
+                f"latest_submission_rev = {ph}, updated_at_ms = {ph} "
+                f"WHERE work_order_id = {ph}",
+                (
+                    WorkOrderStatus.SUBMITTED.value,
+                    new_version,
+                    new_rev,
+                    now_ms,
+                    wo_id,
+                ),
+            )
+
+        audit_seq = self._insert_audit_event(
+            conn,
+            event_type=AuditEventType.WORK_ORDER_SUBMITTED.value,
+            work_order_id=wo_id,
+            actor_id=actor.actor_id,
+            version=new_version,
+            fence_token=wo.fence_token,
+            payload={
+                "submission_id": submission.submission_id,
+                "revision": submission.revision,
+                "artifact_ref": submission.artifact_ref,
+                "artifact_sha256": submission.artifact_sha256,
+            },
+            created_at_ms=now_ms,
+        )
+        if reviewer_actor_id is not None:
+            with _cursor(conn) as cur:
+                cur.execute(
+                    f"INSERT INTO review_messages "
+                    f"(message_id, kind, sender_actor_id, recipient_actor_id, work_order_id, "
+                    f"submission_revision, context_ref_json) "
+                    f"VALUES ({ph}, 'REVIEW_REQUEST', {ph}, {ph}, {ph}, {ph}, {ph})",
+                    (
+                        audit_seq,
+                        actor.actor_id,
+                        reviewer_actor_id,
+                        wo_id,
+                        new_rev,
+                        json.dumps(context_ref) if context_ref is not None else None,
+                    ),
+                )
+
+        updated_wo = WorkOrder(
+            work_order_id=wo.work_order_id,
+            title=wo.title,
+            description=wo.description,
+            payload=wo.payload,
+            status=WorkOrderStatus.SUBMITTED.value,
+            version=new_version,
+            fence_token=wo.fence_token,
+            created_by=wo.created_by,
+            active_holder_id=None,
+            claimed_at_ms=None,
+            lease_expires_at_ms=None,
+            latest_submission_rev=new_rev,
+            created_at_ms=wo.created_at_ms,
+            updated_at_ms=now_ms,
+        )
+        body = {
+            "work_order": updated_wo.to_dict(),
+            "submission": submission.to_dict(),
+        }
+        return body, now_ms
 
     def review_work_order(
         self,
