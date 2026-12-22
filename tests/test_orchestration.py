@@ -76,6 +76,36 @@ def test_restricted_ownership_and_revocation(project, tmp_path):
         create(store, current["token"])
 
 
+def test_work_status_tracks_current_revision_during_rework(project):
+    store, _ = project
+    token, _, _, worker, reviewer = _prepare(store)
+    creator(store, "other")
+    other = auth.issue_orchestrator(store, "other")["token"]
+    oid = create(store, token)["work_order_id"]
+    target = {"work_order_id": oid}
+
+    def check(version, status, revision, review_state):
+        assert auth.scoped_call(store, token, "work_status", target) == {
+            **target, "version": version, "status": status, "revision": revision,
+            "review_state": review_state, "blocker_code": None,
+        }
+        with pytest.raises(NotFoundError):
+            auth.scoped_call(store, other, "work_status", target)
+
+    for revision, verdict in ((1, "REQUEST_CHANGES"), (2, "APPROVE")):
+        version = 1 if revision == 1 else 4
+        digest = str(revision) * 64
+        store.claim_work_order(worker, oid, expected_version=version)
+        check(version + 1, "CLAIMED", revision - 1, None if revision == 1 else "CHANGES_REQUESTED")
+        store.submit_work_order(worker, oid, expected_version=version + 1, fence_token=revision,
+                                artifact_ref="private", artifact_sha256=digest, test_evidence={"ok": True})
+        check(version + 2, "SUBMITTED", revision, "PENDING")
+        store.review_work_order(reviewer, oid, expected_version=version + 2, submission_revision=revision,
+                                artifact_sha256=digest, verdict=verdict, notes="private review")
+        state = "CHANGES_REQUESTED" if revision == 1 else "APPROVED"
+        check(version + 3, state, revision, state)
+
+
 def test_create_reconnect_and_race(project):
     store, clock = project
     creator(store)
@@ -187,6 +217,7 @@ def test_exact_submission_one_charge_independent_review(project):
         auth.scoped_call(store, child, "submit_work_order", submission)
     assert auth.close_launch(*args, actual=1)["state"] == "closed"
     assert auth.close_launch(*args, actual=1)["actual"] == 1
+    assert not _releases(store, worker, target["work_order_id"])
     assert auth.scoped_call(store, token, "work_status", target)["review_state"] == "PENDING"
     message, = store.list_pending_inbox(reviewer)["messages"]
     assert message["kind"] == "REVIEW_REQUEST"
@@ -316,6 +347,23 @@ def test_one_admission_and_dispatch_right_after_restart(project):
             assert conn.execute("SELECT actual FROM budget_operations").fetchall() == [(None,)]
 
 
+def _releases(store, worker, oid):
+    events = store.list_audit_events(worker, work_order_id=oid)["events"]
+    return [event for event in events if event["event_type"] == "LAUNCH_LEASE_RELEASED"]
+
+
+def test_stale_launch_cleanup_does_not_report_release(project):
+    store, clock = project
+    token, policy, key, worker, _ = _prepare(store)
+    lid = _approve(store, token, policy)
+    grant = _admit(store, lid, policy)
+    oid = grant["request"]["work_order_id"]
+    with store._transaction(write=True) as conn:
+        conn.execute("UPDATE work_orders SET fence_token=fence_token+1 WHERE work_order_id=?", (oid,))
+    auth.abort(store, lid, grant["attempt_id"])
+    assert not _releases(store, worker, oid)
+
+
 def test_pretransport_abort_replay_does_not_release_new_fence(project):
     store, clock = project
     token, policy, key, worker, _ = _prepare(store)
@@ -325,9 +373,13 @@ def test_pretransport_abort_replay_does_not_release_new_fence(project):
     oid = grant["request"]["work_order_id"]
     auth.begin_dispatch(store, lid, attempt)
     auth.abort(store, lid, attempt)
+    release, = _releases(store, worker, oid)
+    assert (release["actor_id"], release["version"], release["fence_token"]) == ("builder", 3, 1)
+    assert release["payload"] == {"status": "OPEN"}
     new = store.claim_work_order(worker, oid, expected_version=3).body["work_order"]
     assert new["fence_token"] == 2
     auth.abort(store, lid, attempt)
+    assert _releases(store, worker, oid) == [release]
     with store._transaction() as conn:
         assert store._load_work_order(conn, oid).to_dict() == new
         assert conn.execute("SELECT actual FROM budget_operations").fetchall() == [(0,)]

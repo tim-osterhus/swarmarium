@@ -26,19 +26,27 @@ _FIELDS = {
 }
 
 
-def _status(wo):
+def _status(conn, wo):
+    review_state = None
+    if wo.latest_submission_rev:
+        review = conn.execute(
+            "SELECT verdict FROM reviews WHERE work_order_id=? AND submission_revision=?",
+            (wo.work_order_id, wo.latest_submission_rev),
+        ).fetchone()
+        review_state = "PENDING"
+        if review:
+            review_state = {"APPROVE": "APPROVED", "REQUEST_CHANGES": "CHANGES_REQUESTED"}[review[0]]
     return {
         "work_order_id": wo.work_order_id, "version": wo.version, "status": wo.status,
         "revision": wo.latest_submission_rev,
-        "review_state": {"SUBMITTED": "PENDING", "APPROVED": "APPROVED",
-                         "CHANGES_REQUESTED": "CHANGES_REQUESTED"}.get(wo.status),
+        "review_state": review_state,
         "blocker_code": None,
     }
 
 
 def _orchestrate(store, conn, actor, grant_id, me, operation, data):
     if operation == "work_status":
-        return _status(_owned(store, conn, actor, data["work_order_id"]))
+        return _status(conn, _owned(store, conn, actor, data["work_order_id"]))
     key = data.get("idempotency_key")
     if key:
         action = "scoped:" + operation
@@ -54,7 +62,7 @@ def _orchestrate(store, conn, actor, grant_id, me, operation, data):
         body, _ = store._create_in_txn(conn, actor, title, description, {})
         oid = body["work_order"]["work_order_id"]
         conn.execute("INSERT INTO scoped_orders VALUES (?, ?)", (oid, actor.actor_id))
-        result = _status(store._load_work_order(conn, oid))
+        result = _status(conn, store._load_work_order(conn, oid))
     else:
         from .launch_authority import request_operation
         result = request_operation(store, conn, actor, grant_id, me, operation, data)

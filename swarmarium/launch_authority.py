@@ -305,13 +305,20 @@ def _finish(store, conn, launch, actual):
         (actual, now, launch["attempt_id"]),
     ).rowcount, "SETTLEMENT_CONFLICT")
     request = launch["request"]
-    conn.execute(
+    released = conn.execute(
         """UPDATE work_orders SET status=?, version=version+1, updated_at_ms=?,
            active_holder_id=NULL,claimed_at_ms=NULL,lease_expires_at_ms=NULL
            WHERE work_order_id=? AND status='CLAIMED' AND active_holder_id=? AND version=? AND fence_token=?""",
         (launch["prior_status"], now, request["work_order_id"], request["builder_id"],
          launch["version"], launch["fence_token"]),
-    )
+    ).rowcount
+    if released:
+        store._insert_audit_event(
+            conn, event_type="LAUNCH_LEASE_RELEASED", work_order_id=request["work_order_id"],
+            actor_id=request["builder_id"], version=launch["version"] + 1,
+            fence_token=launch["fence_token"], payload={"status": launch["prior_status"]},
+            created_at_ms=now,
+        )
     return _save(store, conn, launch, "closed" if launch.get("submission") else "cancelled", actual=actual)
 
 
