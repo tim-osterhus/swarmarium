@@ -71,13 +71,32 @@ def begin(e):
     )
 
 
+def test_three_day_assignment_can_reopen_and_expires_on_time(lab, monkeypatch):
+    # Advance the app clock toward real time so signed assertions stay valid.
+    now = store.now_ms() - 72 * 3_600_000
+    monkeypatch.setattr(origin, "now_ms", lambda: now)
+    monkeypatch.setattr(store, "now_ms", lambda: now)
+    ref = stage(lab, seconds=72 * 3600)
+    lab.command({"op": "allow"})
+    c = client(lab)
+    assert send(lab, c).json["expires"] == now + 900_000
+    now += 900_001
+    assert send(lab, c, "session").status_code == 401
+    # Simulate returning with fresh upstream authentication near the deadline.
+    now = ref["expires"] - 60_000
+    assert send(lab, c).json["expires"] == ref["expires"]
+    now = ref["expires"]
+    assert send(lab, c).status_code == 403
+    assert send(lab, c, "view").status_code == 403
+
+
 def test_operator_consent_and_denial_before_static(lab):
     e = lab
     c = client(e)
     assert store.administer(e.path, "review-status", {}) == dict(
         active=False, mapping=None
     )
-    for seconds in (0, True, -1, 1.5, 3601):
+    for seconds in (0, True, -1, 1.5, 259201):
         with pytest.raises(ValueError):
             stage(e, seconds=seconds)
     for i in (
@@ -92,7 +111,9 @@ def test_operator_consent_and_denial_before_static(lab):
             )
     for op in ("/", "/app.js", "/style.css", "start", "respond"):
         assert send(e, c, op).status_code == 403
-    ref = stage(e, seconds=3600)
+    before = store.now_ms()
+    ref = stage(e, seconds=259200)
+    assert before <= ref["expires"] - 259_200_000 <= store.now_ms()
     assert send(e, c).status_code == 403
     with pytest.raises(ValueError):
         stage(e, "b")

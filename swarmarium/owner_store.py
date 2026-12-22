@@ -155,7 +155,7 @@ def manage_review(db, action, data, principal, account, enabled):
             i.subject == principal.subject
             or i.email.casefold() == principal.email.casefold()
             or type(seconds) is not int
-            or not 1 <= seconds <= 3600
+            or not 1 <= seconds <= 72 * 3600
             or not db.execute(
                 "SELECT 1 FROM assignments WHERE owner=? AND locator=?", (account, item)
             ).fetchone()

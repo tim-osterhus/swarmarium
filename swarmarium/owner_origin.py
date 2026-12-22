@@ -52,8 +52,9 @@ def authenticate(identity, keys, token):
     header = jwt.get_unverified_header(token)
     kid = header.get("kid")
     if (
-        set(header) != {"alg", "typ", "kid"}
-        or header["typ"] != "JWT"
+        # Access may omit the optional JOSE typ header (RFC 7519 section 5.1).
+        set(header) not in ({"alg", "kid"}, {"alg", "kid", "typ"})
+        or header.get("typ", "JWT") != "JWT"
         or header["alg"] != "RS256"
         or not isinstance(kid, str)
         or not re.fullmatch("[a-zA-Z0-9_-]{1,128}", kid)
