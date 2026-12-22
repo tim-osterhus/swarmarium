@@ -12,8 +12,8 @@ from .store import SqliteStore
 
 # Local process interface. None of these functions are scoped HTTP operations.
 from .launch_authority import (
-    abort, admit, authorize_runtime, begin_dispatch, begin_hint, cancel_local, close_launch,
-    decide_launch, hold, inspect_launch, ready, record_thread, record_turn,
+    _exists as _has_launches, abort, admit, authorize_runtime, begin_dispatch, begin_hint, cancel_local, close_launch,
+    decide_launch, hold, inspect_launch, ready, reconcile_launch, record_thread, record_turn,
 )
 
 _FIELDS = {
@@ -27,6 +27,10 @@ _FIELDS = {
 
 
 def _status(conn, wo):
+    pending = _has_launches(conn) and conn.execute(
+        "SELECT 1 FROM launches WHERE work_order_id=? AND unresolved=1 AND attempt_id IS NOT NULL",
+        (wo.work_order_id,),
+    ).fetchone()
     review_state = None
     if wo.latest_submission_rev:
         review = conn.execute(
@@ -40,7 +44,7 @@ def _status(conn, wo):
         "work_order_id": wo.work_order_id, "version": wo.version, "status": wo.status,
         "revision": wo.latest_submission_rev,
         "review_state": review_state,
-        "blocker_code": None,
+        "blocker_code": "LAUNCH_PENDING" if pending else None,
     }
 
 

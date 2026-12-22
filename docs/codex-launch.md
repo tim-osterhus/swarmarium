@@ -104,17 +104,17 @@ A lost creation response, unknown writer or unverified usage stays held with its
 
 A refusal before `thread/start` settles at zero and releases the lease once the runner confirms closure of its own process group. If the writer may still be present, the launch stays held and keeps its reservation and lock. A missing creation reply is also held, even after the local process exits.
 
-## Recover local files after settlement
+## Reconcile an expired admission and recover local files
 
-If the runner stopped after settlement but before deleting its local files, explicitly recover the same launch with the exact original private registration. Its generation and paths must still match the approval. The original registration may be expired.
+Use the exact original private registration. Its generation and paths must still match the approval, and the registration may be expired. If the runner stopped before dispatch, `--cleanup` reconciles the admission once its authority deadline has passed. The authority revokes the execution grant, records zero usage and releases the matching lease. Before the deadline, the owner can cancel the admitted request explicitly. Status and inspect calls only read the record. An expired dispatch still requires proof of what happened to its writer and usage.
 
 ```sh
 python -m swarmarium.codex_launch --registration /absolute/registration.json \
-  --db /absolute/authority.db --launch-id SETTLED_LAUNCH_ID --cleanup
+  --db /absolute/authority.db --launch-id LAUNCH_ID --cleanup
 ```
 
-Recovery checks the settlement and exact attempt ID in the private home lock. If a runner crashed before dispatch, first cancel the admitted request to record zero usage. Recovery then requires the full staging tag tied to the original registration and authority database. Current runners hold that database's SQLite writer lock during local staging. Recovery waits for the writer lock or refuses while the attempt is still admitted. A legacy or incomplete staging lock does not prove that its writer stopped.
+Recovery checks settlement and the exact attempt ID in the private home lock. Pre-dispatch file recovery requires the complete staging tag tied to the original registration and authority database. Current runners hold that database's SQLite writer lock during local staging. Legacy or incomplete locks cannot establish that staging stopped.
 
-Recovery removes the attempt's credential files and empty scratch directories. It refuses a changed lock, links, unexpected files, and attempts without proven closure. It starts no Codex process and leaves the work order and recorded usage untouched. A repeat after dispatched cleanup reports `local_scratch_already_clean` if both paths are absent. After pre-dispatch cleanup, the removed tag no longer establishes that the writer used the staging guard. A repeat conservatively reports `local_cleanup_closure_unproven` and makes no changes.
+Cleanup removes the attempt's credential files and empty scratch directories. It refuses changed locks, links, unexpected files, and attempts without proven closure. It starts no Codex process. `predispatch_reconciled` confirms ledger settlement when the command finds no scratch or lock to remove. A repeat after dispatched cleanup reports `local_scratch_already_clean` if both paths are absent. After pre-dispatch cleanup, the removed tag no longer establishes that the writer used the staging guard. A repeat conservatively reports `local_cleanup_closure_unproven` and makes no changes.
 
 For offline verification from a source checkout with development dependencies, run `python -B -m pytest -p no:cacheprovider tests/test_codex_launch.py`. The tests use deterministic native replies and actual enrolled SQLite transitions, including scoped calls, cancellation and independent review. They never start Codex. A passing offline test does not qualify a native build or funded account.

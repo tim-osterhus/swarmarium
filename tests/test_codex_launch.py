@@ -782,3 +782,90 @@ def test_staging_binding_failure_precedes_admission(approved, monkeypatch):
     with pytest.raises(OSError, match="synthetic authority stat failure"):
         launch.run(store, path, launch_id, transport_factory=lambda *a, **kw: None)
     assert auth.inspect_launch(store, launch_id)["state"] == "approved"
+
+
+
+def admit_for_reconciliation(approved, *, stage=None, dispatched=False):
+    store, clock, launch_id, _, pin, _ = approved
+    policy = auth.inspect_launch(store, launch_id)["policy"]
+    admitted = auth.admit(store, launch_id, policy, available_ram_mb=4096, capable=True)
+    binding = launch._staging_binding(store, pin) if stage == "guarded" else None
+    scratch = launch.Scratch(pin, admitted["attempt_id"], staging_binding=binding)
+    if stage == "guarded":
+        launch._stage(store, scratch, admitted, pin)
+    elif stage == "legacy":
+        scratch.stage(pin, admitted["token"], admitted["me"])
+    if dispatched:
+        auth.begin_dispatch(store, launch_id, admitted["attempt_id"])
+    clock.set(admitted["expires_at_ms"])
+    return admitted, scratch
+
+
+@pytest.mark.parametrize("stage", [None, "guarded", "legacy"])
+def test_cleanup_reconciles_expired_admitted_attempt_with_original_registration(approved, monkeypatch, stage):
+    store, _, launch_id, path, pin, _ = approved
+    admitted, scratch = admit_for_reconciliation(approved, stage=stage)
+    monkeypatch.setattr(launch, "now_ms", lambda: pin["expires_at_ms"] + 1)
+    monkeypatch.setattr(AppServer, "__init__", lambda *args, **kwargs: pytest.fail("Native process started"))
+    assert auth.inspect_launch(store, launch_id)["state"] == "admitted"
+    if stage == "legacy":
+        original_lock = scratch.lock.read_bytes()
+        with pytest.raises(Hold, match="local_cleanup_closure_unproven"):
+            launch.cleanup(store, path, launch_id)
+        assert scratch.lock.read_bytes() == original_lock and scratch.token.is_file()
+    else:
+        reason = "local_scratch_cleaned" if stage else "predispatch_reconciled"
+        assert launch.cleanup(store, path, launch_id) == {"state": "cancelled", "reason": reason}
+        assert not scratch.lock.exists() and not scratch.root.exists()
+    settled = auth.inspect_launch(store, launch_id)
+    assert settled["actual"] == 0 and not settled.get("dispatched")
+    assert settled["thread_id"] is None and settled["delivery_id"] is None
+    assert settled["attempt_id"] == admitted["attempt_id"]
+    with pytest.raises(AuthenticationError):
+        auth.scoped_call(store, admitted["token"], "me", {})
+    with pytest.raises(Hold, match="local_cleanup_closure_unproven"):
+        launch.cleanup(store, path, launch_id)
+    assert auth.inspect_launch(store, launch_id) == settled
+
+
+def test_run_reconciles_expired_admission_without_entering_transport(approved, monkeypatch):
+    store, _, launch_id, _, _, _ = approved
+    admit_for_reconciliation(approved)
+    result, transcript = execute(approved, monkeypatch, "zero")
+    assert result == {"state": "cancelled", "reason": "predispatch_reconciled"}
+    assert not transcript.calls
+    settled = auth.inspect_launch(store, launch_id)
+    assert settled["actual"] == 0 and not settled.get("dispatched")
+    result, transcript = execute(approved, monkeypatch, "zero")
+    assert result == {"state": "cancelled", "reason": "already_handled"}
+    assert not transcript.calls and auth.inspect_launch(store, launch_id) == settled
+
+
+def test_expired_dispatch_remains_unsettled_on_cleanup_and_reentry(approved, monkeypatch):
+    store, _, launch_id, path, _, _ = approved
+    _, scratch = admit_for_reconciliation(approved, stage="guarded", dispatched=True)
+    before = auth.inspect_launch(store, launch_id)
+    original_lock = scratch.lock.read_bytes()
+    assert before["state"] == "dispatching"
+    with pytest.raises(Hold, match="local_cleanup_closure_unproven"):
+        launch.cleanup(store, path, launch_id)
+    result, transcript = execute(approved, monkeypatch, "zero")
+    assert result == {"state": "dispatching", "reason": "already_handled"}
+    assert not transcript.calls and auth.inspect_launch(store, launch_id) == before
+    assert scratch.lock.read_bytes() == original_lock and scratch.token.is_file()
+    with store._transaction() as conn:
+        assert conn.execute("SELECT actual FROM budget_operations").fetchall() == [(None,)]
+
+
+def test_expired_admission_recovery_requires_matching_registration(approved, monkeypatch):
+    store, _, launch_id, path, _, _ = approved
+    _, scratch = admit_for_reconciliation(approved, stage="guarded")
+    previous = auth.inspect_launch(store, launch_id)
+    registration = json.loads(path.read_text(encoding="ascii"))
+    registration["expires_at_ms"] += 1
+    path.write_text(json.dumps(registration), encoding="ascii")
+    with pytest.raises(Hold, match="approval_registration_mismatch"):
+        launch.cleanup(store, path, launch_id)
+    with pytest.raises(Hold, match="approval_registration_mismatch"):
+        execute(approved, monkeypatch, "zero")
+    assert auth.inspect_launch(store, launch_id) == previous and scratch.token.is_file()

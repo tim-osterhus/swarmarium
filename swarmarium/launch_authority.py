@@ -322,6 +322,16 @@ def _finish(store, conn, launch, actual):
     return _save(store, conn, launch, "closed" if launch.get("submission") else "cancelled", actual=actual)
 
 
+def reconcile_launch(store, launch_id):
+    """Owner re-entry may release only an expired admission that never acquired dispatch."""
+    with store._transaction(write=True) as conn:
+        launch = _get(conn, launch_id)
+        if (launch["state"] == "admitted" and store._now_ms() >= launch["expires_at_ms"]
+                and not launch.get("dispatched") and not launch.get("uncertain") and launch["thread_id"] is None):
+            return _finish(store, conn, launch, 0)
+        return _view(store, launch)
+
+
 def _cancel(store, conn, launch):
     if launch["state"] in _FINAL | {"cancel_requested", "submitted"}:
         return launch

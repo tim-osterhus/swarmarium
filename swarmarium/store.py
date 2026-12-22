@@ -1011,17 +1011,19 @@ class AuthorityStore:
                 where_clauses.append(f"status = {ph}")
                 params.append(status_filter)
 
-            if available is True:
-                where_clauses.append(
+            if available is not None:
+                claimable = (
                     f"(status IN ('OPEN', 'CHANGES_REQUESTED') "
                     f"OR (status = 'CLAIMED' AND lease_expires_at_ms <= {ph}))"
                 )
-                params.append(now_ms)
-            elif available is False:
-                where_clauses.append(
-                    f"(status IN ('SUBMITTED', 'APPROVED') "
-                    f"OR (status = 'CLAIMED' AND lease_expires_at_ms > {ph}))"
-                )
+                if isinstance(conn, sqlite3.Connection) and conn.execute(
+                    "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='launches'"
+                ).fetchone():
+                    claimable += (
+                        " AND NOT EXISTS (SELECT 1 FROM launches WHERE unresolved=1 "
+                        "AND attempt_id IS NOT NULL AND launches.work_order_id=work_orders.work_order_id)"
+                    )
+                where_clauses.append(claimable if available else f"NOT ({claimable})")
                 params.append(now_ms)
 
             where_sql = f" WHERE {' AND '.join(where_clauses)}" if where_clauses else ""

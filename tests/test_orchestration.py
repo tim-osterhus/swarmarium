@@ -185,6 +185,97 @@ def _connect(store, lid, policy):
     return grant, result["delivery_id"]
 
 
+def test_work_status_reports_only_owned_unresolved_attempt(project, tmp_path):
+    store, clock = project
+    token, policy, *_ = _prepare(store)
+    reader = auth.issue_orchestrator(store, "creator")["token"]
+    order = create(store, token)
+    target = {"work_order_id": order["work_order_id"]}
+    assert auth.scoped_call(store, reader, "work_status", target) == order
+    with store._transaction() as conn:
+        assert not conn.execute("SELECT 1 FROM sqlite_schema WHERE name='launches'").fetchone()
+    lid = _approve(store, token, policy)
+    assert auth.scoped_call(store, reader, "work_status", target) == order
+    with pytest.raises(AuthorizationError):
+        auth.scoped_call(store, reader, "launch_status", {"launch_id": lid})
+    attempt = _admit(store, lid, policy)["attempt_id"]
+    auth.begin_dispatch(store, lid, attempt)
+    auth.record_thread(store, lid, attempt, "thread")
+    auth.hold(store, lid, attempt)
+    blocked = target | {"version": 2, "status": "CLAIMED", "revision": 0,
+                        "review_state": None, "blocker_code": "LAUNCH_PENDING"}
+    assert auth.scoped_call(store, reader, "work_status", target) == blocked
+    creator(store, "other")
+    other = auth.issue_orchestrator(store, "other")["token"]
+    with pytest.raises(NotFoundError):
+        auth.scoped_call(store, other, "work_status", target)
+    sibling = create(store, token, "sibling")
+    assert auth.scoped_call(store, reader, "work_status", {"work_order_id": sibling["work_order_id"]}) == sibling
+    with SqliteStore(tmp_path / "other.db", clock_fn=clock) as second:
+        second.initialize_project("owner", "other")
+        creator(second)
+        other_reader = auth.issue_orchestrator(second, "creator")["token"]
+        with pytest.raises(AuthenticationError):
+            auth.scoped_call(store, other_reader, "work_status", target)
+    clock.advance(61000)
+    with SqliteStore(store.path, clock_fn=clock) as restart:
+        auth.cancel_local(restart, lid)
+        with pytest.raises(ConflictError):
+            auth.close_launch(restart, lid, attempt, "wrong", actual=0)
+        assert auth.scoped_call(restart, reader, "work_status", target) == blocked
+        auth.close_launch(restart, lid, attempt, "thread", actual=0)
+        assert auth.scoped_call(restart, reader, "work_status", target) == order | {"version": 3}
+
+
+def test_reconcile_only_expired_undispatched_admission(project):
+    store, clock = project
+    token, policy, _, worker, _ = _prepare(store)
+    lid = _approve(store, token, policy)
+    grant = _admit(store, lid, policy)
+    oid = grant["request"]["work_order_id"]
+    with SqliteStore(store.path, clock_fn=clock) as restart:
+        assert auth.reconcile_launch(restart, lid)["state"] == "admitted"
+        clock.set(grant["expires_at_ms"])
+        assert auth.inspect_launch(restart, lid)["state"] == "admitted"
+        assert not _releases(restart, worker, oid)
+        closed = auth.reconcile_launch(restart, lid)
+        assert closed["state"] == "cancelled" and closed["actual"] == 0
+        clock.advance(1)
+        assert auth.reconcile_launch(restart, lid) == closed
+        assert len(_releases(restart, worker, oid)) == 1
+        with restart._transaction() as conn:
+            assert conn.execute("SELECT actual FROM budget_operations").fetchall() == [(0,)]
+            assert conn.execute("SELECT revoked_ms FROM scoped_grants WHERE grant_id=?",
+                                (grant["execution_id"],)).fetchone() == (grant["expires_at_ms"],)
+        assert restart.claim_work_order(worker, oid, expected_version=3).body["lease"]["fence_token"] == 2
+
+
+def test_expired_dispatch_stays_blocked_in_pull_discovery(project):
+    store, clock = project
+    token, policy, _, worker, _ = _prepare(store)
+    lid = _approve(store, token, policy)
+    grant = _admit(store, lid, policy)
+    oid = grant["request"]["work_order_id"]
+    sibling = create(store, token, "other")["work_order_id"]
+    auth.begin_dispatch(store, lid, grant["attempt_id"])
+    clock.set(grant["expires_at_ms"])
+    with SqliteStore(store.path, clock_fn=clock) as restart:
+        def listed(available):
+            rows = restart.list_work_orders(worker, available=available)["work_orders"]
+            return {row["work_order_id"] for row in rows}
+
+        assert listed(True) == {sibling}
+        assert auth.reconcile_launch(restart, lid)["state"] == "dispatching"
+        auth.hold(restart, lid, grant["attempt_id"])
+        assert auth.reconcile_launch(restart, lid)["state"] == "held"
+        assert listed(True) == {sibling}
+        assert listed(False) == {oid}
+        assert listed(None) == {oid, sibling}
+        assert not _releases(restart, worker, oid)
+        with restart._transaction() as conn:
+            assert conn.execute("SELECT actual FROM budget_operations").fetchall() == [(None,)]
+
+
 def test_exact_submission_one_charge_independent_review(project):
     store, clock = project
     token, policy, device, worker, reviewer = _prepare(store)

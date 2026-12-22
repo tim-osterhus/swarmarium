@@ -347,6 +347,11 @@ def run(store, path, launch_id, *, zero_turn=True, transport_factory=AppServer, 
     if not zero_turn and not (cfg["allow_inference"] and transport_factory.inference_surface_proven):
         raise Hold(_INFERENCE_HOLD)
     candidate = authority.inspect_launch(store, launch_id)
+    if candidate["state"] == "admitted" and candidate["expires_at_ms"] <= store._now_ms():
+        _check_policy(candidate, cfg)
+        candidate = authority.reconcile_launch(store, launch_id)
+        if candidate["state"] == "cancelled":
+            return {"state": candidate["state"], "reason": "predispatch_reconciled"}
     if candidate["state"] != "approved":
         return {"state": candidate["state"], "reason": "already_handled"}
     policy = _check_policy(candidate, cfg)
@@ -461,29 +466,38 @@ def run(store, path, launch_id, *, zero_turn=True, transport_factory=AppServer, 
 
 
 def cleanup(store, path, launch_id):
-    """Recover the local files of an already settled writer."""
+    """Reconcile expired pre-dispatch admission and recover settled local files."""
     candidate = authority.inspect_launch(store, launch_id)
-    dispatched = candidate.get("dispatched") is True
-    actual = candidate.get("actual")
-    if (candidate["state"] not in {"cancelled", "closed"} or not candidate["attempt_id"]
-            or type(actual) is not int or actual not in {0, 1}
-            or (not dispatched and (actual != 0 or candidate["state"] != "cancelled"
-                                   or candidate["thread_id"] is not None or candidate.get("uncertain")))):
+    if candidate["state"] not in {"admitted", "cancelled", "closed"} or not candidate["attempt_id"]:
         raise Hold("local_cleanup_closure_unproven")
     cfg = _registration_file(path)
     _check_policy(candidate, cfg)
     _private_roots(cfg, path)
+    reconciled = False
+    if candidate["state"] == "admitted" and candidate["expires_at_ms"] <= store._now_ms():
+        candidate = authority.reconcile_launch(store, launch_id)
+        reconciled = candidate["state"] == "cancelled"
+    dispatched = candidate.get("dispatched") is True
+    actual = candidate.get("actual")
+    if (type(actual) is not int or actual not in {0, 1}
+            or (not dispatched and (actual != 0 or candidate["state"] != "cancelled"
+                                   or candidate["thread_id"] is not None or candidate.get("uncertain")))):
+        raise Hold("local_cleanup_closure_unproven")
     binding = _staging_binding(store, cfg)
     scratch = Scratch(cfg, candidate["attempt_id"], staging_binding=binding, allow_legacy=dispatched)
     # Serialize with live staging and normal cleanup on this exact authority.
     # Pre-dispatch recovery requires the tag produced by that staging path.
     with store._transaction(write=True):
-        if not dispatched and (binding is None or not os.path.lexists(scratch.lock)):
-            raise Hold("local_cleanup_closure_unproven")
         if not os.path.lexists(scratch.lock):
             if os.path.lexists(scratch.root):
                 raise Hold("local_writer_unproven")
+            if reconciled:
+                return {"state": candidate["state"], "reason": "predispatch_reconciled"}
+            if not dispatched:
+                raise Hold("local_cleanup_closure_unproven")
             return {"state": candidate["state"], "reason": "local_scratch_already_clean"}
+        if not dispatched and binding is None:
+            raise Hold("local_cleanup_closure_unproven")
         scratch.lock_owned = scratch.root_owned = True
         if not scratch.clean(unlock=True):
             return {"state": candidate["state"], "reason": "local_scratch_cleanup_pending"}
@@ -496,7 +510,7 @@ def main(argv=None):
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--generation", action="store_true", help="Read local pin only, without starting Codex")
     mode.add_argument("--zero-turn", action="store_true", help="Prove me and empty pickup without opening assignment")
-    mode.add_argument("--cleanup", action="store_true", help="Clean files of an already settled attempt")
+    mode.add_argument("--cleanup", action="store_true", help="Reconcile expired pre-dispatch admission or clean settled local files")
     mode.add_argument("--run", action="store_true", help="Run only after the native tool gate is qualified")
     parser.add_argument("--db", type=Path)
     parser.add_argument("--launch-id")
@@ -517,6 +531,7 @@ def main(argv=None):
         print(json.dumps(result))
         return 0 if result["reason"] in {
             "zero_turn_proven", "native_activity_closed", "local_scratch_cleaned", "local_scratch_already_clean",
+            "predispatch_reconciled",
         } else 1
     except (*_RUNTIME_ERRORS, subprocess.SubprocessError, ImportError, KeyboardInterrupt) as exc:
         print(json.dumps({"state": "blocked", "reason": str(exc) if isinstance(exc, Hold) else "launch_guard_failed"}))
