@@ -1,9 +1,10 @@
-"""Expose the Swarmarium HTTP client through the optional stdio MCP server."""
+"""Expose a startup-pinned Swarmarium profile through MCP."""
 
 from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -14,6 +15,121 @@ from types import UnionType
 from typing import Any, get_args, get_origin
 
 from .client import SwarmariumAPIError, SwarmariumClient, token_from_env
+
+
+_PROFILES = frozenset({"worker", "orchestrator", "execution"})
+_IDENTITY_FIELDS = ("installation_id", "project_id", "actor_id")
+_EXECUTION_IDS = ("member_id", "device_id", "launch_id", "execution_id")
+_ORCHESTRATOR_TOOLS = frozenset({"me", "create_work_order", "work_status"})
+_LAUNCH_TOOLS = frozenset({"request_worker", "launch_status", "cancel_launch"})
+_EXECUTION_TOOLS = frozenset({"me", "pickup", "get_work_order", "record_receipt", "submit_work_order"})
+
+
+class _ScopedProfile:
+    def __init__(self, client: SwarmariumClient, profile: str, identity: dict[str, str]) -> None:
+        self.client = client
+        self.profile = profile
+        self.identity = identity
+        self.initial = self.me()
+        self.tools = frozenset(self.initial["tools"])
+
+    def me(self) -> dict[str, Any]:
+        scope = self.client.scoped_call("me", {})
+        fields = {*self.identity, "profile", "active", "expires_at_ms", "tools"}
+        allowed = (_ORCHESTRATOR_TOOLS, _ORCHESTRATOR_TOOLS | _LAUNCH_TOOLS)
+        if self.profile == "execution":
+            fields.update((*_EXECUTION_IDS, "role"))
+            allowed = (_EXECUTION_TOOLS,)
+        tools = scope.get("tools")
+        until = scope.get("expires_at_ms")
+        valid = (
+            set(scope) == fields
+            and scope["profile"] == self.profile and scope["active"] is True
+            and all(scope[field] == value for field, value in self.identity.items())
+            and type(until) is int and until > 0
+            and isinstance(tools, list)
+            and all(isinstance(tool, str) for tool in tools)
+            and len(set(tools)) == len(tools)
+            and frozenset(tools) in allowed
+        )
+        if self.profile == "execution":
+            valid = valid and scope["role"] == "builder" and all(
+                isinstance(scope[field], str) and scope[field].strip() for field in _EXECUTION_IDS
+            )
+        if not valid:
+            raise SwarmariumAPIError(0, "MCP_SCOPE_MISMATCH", "Unexpected MCP identity or tools")
+        return scope
+
+    def verify(self) -> dict[str, Any]:
+        scope = self.me()
+        if scope != self.initial:
+            raise SwarmariumAPIError(0, "MCP_SCOPE_CHANGED", "MCP identity or tools changed")
+        return scope
+
+    def call(self, operation: str, data: dict[str, Any]) -> dict[str, Any]:
+        self.verify()
+        return self.client.scoped_call(operation, data)
+
+
+def _add_scoped_tools(scoped: _ScopedProfile, add_tool: Callable[..., None]) -> None:
+    def me() -> dict[str, Any]:
+        return scoped.verify()
+
+    def create_work_order(title: str, idempotency_key: str, description: str = "") -> dict[str, Any]:
+        return scoped.call("create_work_order", {
+            "title": title, "description": description, "idempotency_key": idempotency_key,
+        })
+
+    def work_status(work_order_id: str) -> dict[str, Any]:
+        return scoped.call("work_status", {"work_order_id": work_order_id})
+
+    def request_worker(
+        work_order_id: str, expected_version: int, builder_id: str, model: str, idempotency_key: str,
+    ) -> dict[str, Any]:
+        return scoped.call("request_worker", {
+            "work_order_id": work_order_id, "expected_version": expected_version, "builder_id": builder_id,
+            "model": model, "idempotency_key": idempotency_key,
+        })
+
+    def launch_status(launch_id: str) -> dict[str, Any]:
+        return scoped.call("launch_status", {"launch_id": launch_id})
+
+    def cancel_launch(launch_id: str, idempotency_key: str) -> dict[str, Any]:
+        return scoped.call("cancel_launch", {"launch_id": launch_id, "idempotency_key": idempotency_key})
+
+    def pickup() -> dict[str, Any]:
+        return scoped.call("pickup", {})
+
+    def get_work_order(work_order_id: str) -> dict[str, Any]:
+        return scoped.call("get_work_order", {"work_order_id": work_order_id})
+
+    def record_receipt(message_id: str, stage: str) -> dict[str, Any]:
+        return scoped.call("record_receipt", {"message_id": message_id, "stage": stage})
+
+    def submit_work_order(
+        work_order_id: str, expected_version: int, fence_token: int, artifact_ref: str, artifact_sha256: str,
+        test_evidence: dict[str, Any], idempotency_key: str,
+    ) -> dict[str, Any]:
+        return scoped.call("submit_work_order", {
+            "work_order_id": work_order_id, "expected_version": expected_version, "fence_token": fence_token,
+            "artifact_ref": artifact_ref, "artifact_sha256": artifact_sha256, "test_evidence": test_evidence,
+            "idempotency_key": idempotency_key,
+        })
+
+    for operation, description in (
+        (me, "Verify the pinned identity, scope and permitted tools."),
+        (create_work_order, "Open a work order with a stable operation key and return its safe status."),
+        (work_status, "Read the safe status of a work order this identity created."),
+        (request_worker, "Request one enrolled Codex worker for an authorized order, subject to owner approval."),
+        (launch_status, "Read the safe status of a worker request this identity opened."),
+        (cancel_launch, "Request cancellation of a worker launch this identity opened."),
+        (pickup, "Check for this execution's one released assignment."),
+        (get_work_order, "Read the work order released to this execution."),
+        (record_receipt, "Record OBSERVED or ACKNOWLEDGED for this execution's assignment."),
+        (submit_work_order, "Submit pinned artifact and test evidence for independent review."),
+    ):
+        if operation.__name__ in scoped.tools:
+            add_tool(operation, description)
 
 
 def _inbox_hint(directory, client):
@@ -27,7 +143,13 @@ def _inbox_hint(directory, client):
         return None
 
 
-def _create_server(client: SwarmariumClient, *, inbox_hints: Path | None = None):
+def _create_server(
+    client: SwarmariumClient,
+    *,
+    inbox_hints: Path | None = None,
+    scoped: _ScopedProfile | None = None,
+    streamable_http: bool = False,
+):
     from mcp import types
     from mcp.server.fastmcp import FastMCP
     from mcp.server.fastmcp.exceptions import ToolError
@@ -35,6 +157,14 @@ def _create_server(client: SwarmariumClient, *, inbox_hints: Path | None = None)
     operations: dict[str, tuple[Callable[..., dict[str, Any]], Signature]] = {}
 
     class SwarmariumMCP(FastMCP):
+        async def list_tools(self):
+            if scoped is not None:
+                try:
+                    await asyncio.to_thread(scoped.verify)
+                except (SwarmariumAPIError, ValueError, TypeError):
+                    raise ToolError("[MCP_SCOPE_UNAVAILABLE] Could not verify the configured MCP scope.") from None
+            return await super().list_tools()
+
         async def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any] | types.CallToolResult:
             if name not in operations:
                 raise ToolError("[UNKNOWN_TOOL] Swarmarium does not expose that tool.")
@@ -60,7 +190,7 @@ def _create_server(client: SwarmariumClient, *, inbox_hints: Path | None = None)
 
             try:
                 result = await asyncio.to_thread(operation, **arguments)
-                if inbox_hints is not None and inbox_hints.is_absolute() and name in (
+                if scoped is None and inbox_hints is not None and inbox_hints.is_absolute() and name in (
                     "list_work_orders", "get_work_order", "list_sessions", "get_checkpoint",
                 ):
                     hint = await asyncio.to_thread(_inbox_hint, inbox_hints, client)
@@ -89,11 +219,15 @@ def _create_server(client: SwarmariumClient, *, inbox_hints: Path | None = None)
             except Exception:
                 raise ToolError("[INTERNAL_ERROR] Swarmarium tool request failed.") from None
 
-    server = SwarmariumMCP("Swarmarium")
+    server = SwarmariumMCP("Swarmarium", stateless_http=streamable_http, json_response=streamable_http)
 
     def add_tool(operation: Callable[..., dict[str, Any]], description: str) -> None:
         server.add_tool(operation, description=description)
         operations[operation.__name__] = operation, signature(operation, eval_str=True)
+
+    if scoped is not None:
+        _add_scoped_tools(scoped, add_tool)
+        return server
 
     def get_submission_evidence(
         work_order_id: str, submission_revision: int, artifact_sha256: str
@@ -184,9 +318,21 @@ def main() -> int:
     if len(sys.argv) != 1:
         print("Swarmarium MCP accepts no command line arguments.", file=sys.stderr)
         return 2
+    profile = os.environ.get("SWARMARIUM_MCP_PROFILE", "worker")
+    transport = os.environ.get("SWARMARIUM_MCP_TRANSPORT", "stdio")
+    frontend = os.environ.get("SWARMARIUM_MCP_CLIENT")
+    if profile not in _PROFILES:
+        print("Unknown SWARMARIUM_MCP_PROFILE.", file=sys.stderr)
+        return 2
+    if frontend is not None and (profile != "orchestrator" or frontend not in ("dot", "muse")):
+        print("SWARMARIUM_MCP_CLIENT must identify a Dot or Muse orchestrator.", file=sys.stderr)
+        return 2
+    if transport not in ("stdio", "streamable-http") or (transport == "streamable-http" and frontend is None):
+        print("Streamable HTTP requires a pinned Dot or Muse orchestrator.", file=sys.stderr)
+        return 2
     url = os.environ.get("SWARMARIUM_URL", "")
     try:
-        token = token_from_env()
+        token = token_from_env(url, protected=profile != "worker")
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 2
@@ -198,15 +344,42 @@ def main() -> int:
     except ValueError:
         print("SWARMARIUM_URL must be a valid HTTP or HTTPS URL.", file=sys.stderr)
         return 2
+    scoped = None
+    bridge = None
+    if profile != "worker":
+        identity = {field: os.environ.get("SWARMARIUM_" + field.upper(), "") for field in _IDENTITY_FIELDS}
+        if not all(value.strip() for value in identity.values()):
+            print("Set the local Swarmarium installation, project and actor IDs.", file=sys.stderr)
+            return 2
+        if transport == "streamable-http":
+            from .mcp_bridge import LoopbackBridge
+
+            try:
+                bridge = LoopbackBridge.from_env(token)
+            except ValueError as exc:
+                print(str(exc), file=sys.stderr)
+                return 2
+        try:
+            scoped = _ScopedProfile(client, profile, identity)
+        except (SwarmariumAPIError, ValueError, TypeError):
+            print("Could not verify the configured Swarmarium MCP identity and tools.", file=sys.stderr)
+            return 2
+        # The SDK logs unknown caller-supplied tool names at warning level.
+        logging.getLogger("mcp.server.lowlevel.server").setLevel(logging.ERROR)
     try:
-        hints = os.environ.get("SWARMARIUM_MCP_INBOX_HINTS")
-        server = _create_server(client, inbox_hints=Path(hints) if hints else None)
+        hints = os.environ.get("SWARMARIUM_MCP_INBOX_HINTS") if profile == "worker" else None
+        server = _create_server(
+            client, inbox_hints=Path(hints) if hints else None, scoped=scoped, streamable_http=bridge is not None,
+        )
     except ModuleNotFoundError as exc:
         if exc.name != "mcp":
             raise
         print("Install the Swarmarium MCP extra (swarmarium[mcp]).", file=sys.stderr)
         return 2
-    server.run(transport="stdio")
+    if bridge is None:
+        server.run(transport="stdio")
+    else:
+        bridge.run(server)
     return 0
 
 

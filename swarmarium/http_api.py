@@ -522,6 +522,22 @@ class SwarmariumRequestHandler(BaseHTTPRequestHandler):
                 return 202, store.pair_device(credential, **body)
             return 200, store.renew_agent(credential, **body)
 
+        if len(segments) == 3 and segments[:2] == ["v1", "scoped"]:
+            if not isinstance(store, SqliteStore):
+                raise _FramingError(404, "NOT_FOUND", "Route not found")
+            self._require_method(method, ("POST",))
+            if query or self.headers.get_all("Idempotency-Key") is not None:
+                raise _FramingError(400, "BAD_REQUEST", "Unexpected scoped request parameters")
+            token = self._extract_bearer_token()
+            try:
+                body = self._read_json_object_body()
+            except _FramingError as exc:
+                raise _FramingError(exc.status_code, exc.code, "Invalid scoped request",
+                                    drain_before_close=exc.drain_before_close) from None
+            from .orchestration import scoped_call
+
+            return 200, scoped_call(store, token, segments[2], body)
+
         if len(segments) == 3 and segments[:2] == ["v1", "budgets"]:
             action = segments[2]
             if not isinstance(store, SqliteStore) or action not in {"offer", "status", "withdraw", "settle", "reserve"}:

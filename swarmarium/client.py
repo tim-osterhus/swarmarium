@@ -6,6 +6,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 from pathlib import Path
 import ssl
 import time
@@ -22,20 +23,38 @@ from .workspace import validate_manifest
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
-def token_from_env(authority: str | None = None) -> str | None:
-    """Load only the worker credential. A paired device key stays with its owner."""
+def read_private_credential(path: Path) -> str:
+    """Read a small ASCII secret from an absolute current-user-only file."""
+    if not path.is_absolute():
+        raise EnrollmentFileError("Credential file must have an absolute path")
+    require_private(path)
+    with path.open("rb") as stream:
+        data = stream.read(4097)
+    if not data or len(data) > 4096:
+        raise EnrollmentFileError("Invalid credential file size")
+    return data.decode("ascii").strip()
+
+
+def token_from_env(authority: str | None = None, *, protected: bool = False) -> str | None:
+    """Load a worker credential. A paired device key stays with its owner."""
     token = os.environ.get("SWARMARIUM_TOKEN")
     filename = os.environ.get("SWARMARIUM_TOKEN_FILE")
+    if protected and (filename is None or token is not None):
+        raise ValueError("Scoped MCP requires a sealed SWARMARIUM_TOKEN_FILE")
     if filename is None:
         return token
     if token:
         raise ValueError("Configure only one of SWARMARIUM_TOKEN and SWARMARIUM_TOKEN_FILE")
     try:
-        token = Path(filename).read_text(encoding="ascii").strip()
+        path = Path(filename)
+        token = read_private_credential(path) if protected else path.read_text(encoding="ascii").strip()
         if token.startswith(peer_secrets.PREFIX):
-            require_private(Path(filename))
+            if not protected:
+                require_private(path)
             endpoint = authority if authority is not None else os.environ.get("SWARMARIUM_URL", "")
             token = peer_secrets.unseal("worker", token, endpoint)
+        elif protected:
+            raise EnrollmentFileError("Expected a sealed credential")
     except (OSError, UnicodeError, EnrollmentFileError):
         raise ValueError("Could not read SWARMARIUM_TOKEN_FILE") from None
     if not token or not token.isprintable() or any(c.isspace() for c in token):
@@ -267,6 +286,13 @@ class SwarmariumClient:
             raise ValueError("Invalid device budget action")
         _, result = self.request("POST", f"/v1/budgets/{action}", token=device_key,
                                  body={**data, "installation_id": installation_id})
+        return result
+
+    def scoped_call(self, operation: str, data: dict[str, Any]) -> dict[str, Any]:
+        """Call the project authority with the configured scoped credential."""
+        if not re.fullmatch(r"[a-z][a-z_]{0,63}", operation):
+            raise ValueError("Invalid scoped operation")
+        _, result = self.request("POST", f"/v1/scoped/{operation}", body=data)
         return result
 
     def health(self) -> dict[str, Any]:
