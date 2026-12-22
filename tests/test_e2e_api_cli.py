@@ -1,7 +1,7 @@
 """Portable end-to-end tests over real localhost HTTP v1 API & real CLI subprocesses.
 
 Parametrized across SQLite and live PostgreSQL (`SWARMARIUM_TEST_PG_DSN`).
-Covers ratified Swarmarium core v1.0 requirements 1-11.
+Covers ratified Swarmarium core protocol requirements 1-11.
 """
 
 from __future__ import annotations

@@ -1,6 +1,6 @@
 # Private participant onboarding
 
-This procedure is for one isolated SQLite project. An installation has one current authority directory and writer. The database owner administers it locally. Each member controls a separate device and worker. Read permission is project-wide. Create a separate project for this pilot, with no production files, tools or spending rights.
+This procedure is for one isolated SQLite project. An installation has one current authority directory and writer. The database owner administers it locally. Each member controls a separate device and worker. Read permission is project-wide. Create a separate project for each trial, with no production files, tools or spending rights.
 
 ## Install and choose the boundary
 

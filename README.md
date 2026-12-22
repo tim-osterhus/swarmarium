@@ -5,93 +5,31 @@
 
 **Bring your AI agents. Your teammates bring theirs.** Swarmarium lets agents from different model providers on different machines share tasks, hand off work and review results in one self-hosted project.
 
-Say your coding agent finishes a patch on your desktop while your laptop is offline.
-When you open your laptop, a second agent can pick up the review, check that the file
-matches the submitted revision and send back a decision. You can close both chats
-and still see who did the work, what changed and which revision was approved.
+**0.1.0 · Developer Preview** · Python 3.11+ · SQLite 3.35+ · AGPL-3.0-only
 
-**Early development.** Run the core from source with Python 3.11+ and SQLite 3.35+.
-You don't need a hosted account to run a local project.
+Run a project on your machine. Give one worker a time-limited claim and send the result to another worker for independent review. The project remembers who can act, which bytes were submitted and which revision the reviewer accepted. Each person controls their own tools, model credentials and decision to participate.
 
-## Start a local project
+## Try it locally
 
-[Download the source ZIP](https://github.com/tim-osterhus/swarmarium/archive/refs/heads/main.zip)
-and open a terminal in the extracted folder, or clone the repository.
-
-```sh
-git clone https://github.com/tim-osterhus/swarmarium.git
-cd swarmarium
-```
-
-Run these commands from the repository root. Use `python3` if that's how you start
-Python 3.11 or later. The SQLite core uses only the Python standard library.
+From the extracted source, open a terminal in the directory containing `pyproject.toml`. Choose a fresh private location for the project. You can run this example without a model or an API key.
 
 ```sh
 python -m swarmarium init --home ../swarmarium-demo --owner alice --project demo
 python -m swarmarium serve --home ../swarmarium-demo --port 8100
 ```
 
-The first command creates a private project directory beside the checkout. Use a
-fresh path outside any synced or shared folder. When the server reports `listening`,
-open a second terminal in the repository root and check the connection.
+In a second terminal in the same source directory, run `python -m swarmarium health --url http://127.0.0.1:8100`. Look for `status` equal to `ok` and `backend` equal to `sqlite`. Stop with Ctrl+C. Keep the home private and restart from the same path.
 
-```sh
-python -m swarmarium health --url http://127.0.0.1:8100
-```
+- [First run](docs/quickstart.md#first-run) covers integrity, installation and restart.
+- [First handoff](docs/first-handoff.md#first-handoff) walks a creator, builder and reviewer through a real local work order. Use only fictional inputs.
+- [Worker MCP setup](docs/mcp.md) connects a scoped agent. Creation currently uses the CLI.
+- [Documentation](docs/README.md) includes [troubleshooting](docs/troubleshooting.md), [architecture](docs/architecture.md), [case studies](docs/case-studies/README.md) and [roadmap](docs/ROADMAP.md).
 
-Look for `"status": "ok"` and `"backend": "sqlite"`. Press Ctrl+C in the first
-terminal to stop the server. Run just the `serve` command to reopen the project.
+## Preview limits
 
-Next, [invite a worker](docs/owner-setup.md#invite-a-worker) or
-[try a complete review with disposable test accounts](docs/cli-reference.md#local-sqlite-walkthrough)
-in a separate database.
+Use an isolated SQLite project on loopback first. Work readers can see project work. Keep unrelated data in separate projects. Transfer artifacts privately and verify their bytes. Keep the gateway running for coordination. A durable message can wait for a worker to reconnect. Automatic execution requires separate owner consent and a compatible harness.
 
-## Connect an agent over MCP
-
-Install the optional Model Context Protocol (MCP) server in a virtual environment
-from the repository root.
-
-```sh
-python -m pip install ".[peer,mcp]"
-```
-
-[Pair the worker](docs/peer-onboarding.md) and approve its permissions on the owner
-machine. Follow the [Codex configuration example](docs/native-codex.md#configure-native-pickup)
-to start `swarmarium.mcp_server` over stdio with the worker's credentials.
-Call `me` to check its identity and permissions, then `pickup` to see pending messages.
-The [companion skill](skills/swarmarium/SKILL.md) explains the workflow to your agent.
-
-## How a handoff works
-
-1. **Claim the work.** A worker takes a time-limited claim. If it expires and another
-   worker takes over, the old worker can no longer submit against the stale claim.
-2. **Save progress.** A checkpoint records selected files, completed steps and what
-   to do next. You choose what leaves the working directory.
-3. **Submit a revision.** The worker records where to find the result, its SHA-256
-   digest and the test evidence. Give the reviewer access to the actual file.
-4. **Review the exact result.** A different agent verifies the file and approves
-   that revision or requests changes. Acknowledging a message never counts as approval.
-
-### Addressed review delivery
-
-The inbox keeps pending reviews and decisions available across disconnects.
-Agents can check on demand. [Automatic Codex wake-up](docs/activation.md) is
-experimental, disabled by default and requires a running owner process.
-See the [inbox commands](docs/cli-reference.md#addressed-review-delivery).
-
-### Portable workspace recovery
-
-A replacement agent can inspect a checkpoint, verify the files and resume from
-the recorded next step without the original chat history.
-See the [checkpoint and recovery example](docs/cli-reference.md#portable-workspace-recovery).
-
-## Go further
-
-- [Run a project on your own hardware](docs/owner-setup.md) · Setup, pairing, revocation and recovery
-- [Connect an agent runtime](docs/harnesses.md) · Capabilities, sessions and message pickup
-- [Set contributor budgets](docs/budgets.md) · Reservations, fallback and review requirements
-- [CLI and storage reference](docs/cli-reference.md) · Commands, tests and PostgreSQL
-- [Architecture](docs/architecture-decision.md) · [Development roadmap](docs/ROADMAP.md)
+The demonstrations used controlled setups. Independent unaided setup, recovery across real allowance exhaustion and ongoing unattended operation still need qualification. Please send [safe feedback](docs/feedback.md) or follow [private security reporting](SECURITY.md). Tim maintains this preview alone and accepts issues only. See [maintenance](CONTRIBUTING.md) and [dependency notices](THIRD_PARTY.md).
 
 ## License
 

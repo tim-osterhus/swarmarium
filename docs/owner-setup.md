@@ -2,7 +2,7 @@
 
 The owner setup targets one owner-operated SQLite project on a workstation or server. The owner is the operating system account that controls the authority directory. The owner chooses member, device and agent IDs. These are local labels, with one agent per paired device in this version. A device credential can rotate its own worker credential. It cannot change project permissions. In projects with [contributor budgets](budgets.md) enabled, the device key also controls its own contribution and settlement.
 
-Unmanaged SQLite projects, PostgreSQL and SpacetimeDB retain their previous provisioning. Keep the disposable seeded walkthrough separate. Never use a test actor for real work.
+Unmanaged SQLite projects, PostgreSQL and SpacetimeDB retain their previous provisioning. Never use a test actor for real work.
 
 ## Install
 
@@ -23,7 +23,7 @@ For the base authority on Windows, use the following commands after creating the
 For a protected worker running MCP, use a fresh environment and install the verified wheel with both extras. Substitute the actual wheel filename. The build above creates only the project wheel. Offline installation also requires compatible dependency wheels for the participant's platform in `wheels`.
 
 ```sh
-python -m pip install --no-index --find-links wheels "wheels/swarmarium-1.0.0-py3-none-any.whl[peer,mcp]"
+python -m pip install --no-index --find-links wheels "wheels/swarmarium-0.1.0-py3-none-any.whl[peer,mcp]"
 ```
 
 Run the command with the participant environment's Python. If installing from the verified checkout instead, use `python -m pip install ".[peer,mcp]"`. Pairing and protected CLI use require `peer` even without MCP. Legacy plaintext worker files can use MCP with just the `mcp` extra. After [owner approval](peer-onboarding.md#verify-approve-or-decline), follow the [worker-only environment and pickup checks](native-codex.md#configure-native-pickup).
@@ -51,7 +51,7 @@ python -m swarmarium serve --home authority --host 192.168.1.5 --port 8100 --tls
 
 Choose a client HTTPS URL whose hostname or IP matches the certificate. Use the normal trust store or set `SWARMARIUM_CA_FILE` to the trusted private CA bundle before pairing, renewal, CLI use or MCP startup. Verify the owner and endpoint independently before passing an invitation. Both certificate and key flags are required together. Restart the gateway after replacement. This pilot has no public ingress or automated certificate provisioning.
 
-For an outbound-only client or an overlay address outside those private ranges, keep the loopback listener and use the SSH forward below. For a separate participant, supply a dedicated restricted route that cannot access the authority files or an owner's shell.
+For an outbound-only client or an overlay address outside those private ranges, keep the loopback listener and use the SSH forward in the [participant guide](peer-onboarding.md#restricted-route). For a separate participant, supply a dedicated restricted route that cannot access the authority files or an owner's shell.
 
 ## Invite a worker
 
@@ -69,11 +69,11 @@ Follow the [participant installation, protected key storage, restricted route an
 
 Worker processes get only the protected worker file and their separate private wrapping key. Keep the device wrapping key, device file and authority directory outside that account or sandbox. An environment variable alone does not enforce separation. An isolated participant uses a separate project for all data shared with its readers.
 
-See the [session and harness guide](harnesses.md) for the authenticated connection check, capability directory, Codex hook configuration and independent-owner test.
+See the [session and harness guide](harnesses.md) for the authenticated connection check, capability directory, Codex hook configuration and session limits.
 
 ## Reconnect, rotate or revoke
 
-On startup and after reconnect, `pickup` returns the first batch of unacknowledged incoming messages. It checks older pages, including observed messages. The default is one scan. Optional polling lasts up to 300 seconds plus request time. It retries connection failures during the wait and stops on authorization failure. Polling cannot wake an inactive process. Check the pinned evidence, then use the [receipt and review workflow](../README.md#addressed-review-delivery). Use `inbox` for history. Pickup never acknowledges or approves a message.
+On startup and after reconnect, `pickup` returns the first batch of unacknowledged incoming messages. It checks older pages, including observed messages. The default is one scan. Optional polling lasts up to 300 seconds plus request time. It retries connection failures during the wait and stops on authorization failure. Polling cannot wake an inactive process. Check the pinned evidence, then use the [receipt and review workflow](cli-reference.md#addressed-review-delivery). Use `inbox` for history. Pickup never acknowledges or approves a message.
 
 ```sh
 python -m swarmarium renew --url http://127.0.0.1:18100 --identity laptop
@@ -95,7 +95,3 @@ Revocation blocks further access and renewal, including retries of older command
 For a planned cold backup, stop the gateway and all local admin operations. Keep a complete, access-controlled copy of the authority directory including any SQLite sidecars, plus referenced external files and the exact wheel. Keep owner and device credentials separate. Check the copy's integrity offline and preserve owner-only permissions. Treat the backup as sensitive.
 
 For an upgrade, retain the old environment, test the replacement on isolated data first and start the new version against the single current home. Verify health, the expected identity, the order history and pending reviews. If rollback requires replacing data, stop the writer first. Only restore a known-current copy under the same owner's controls. Reconcile all later grants, revocations, submissions and uncertain effects before enabling any access. An older copy can reactivate a revoked grant. Keep it offline when continuity cannot be established.
-
-A Windows drill upgraded an enrolled SQLite project between two pinned development wheels. The replacement recovered an observed review that was still awaiting acknowledgment. A second cold start from a current backup preserved both decisions, receipts, replay results and revocations. Both wheels carried the same package version. Keep their digests with the backup.
-
-These are manual operator steps. Automated disaster recovery, rehoming, paired access across distinct installations, independently verified ownership and unattended harness wake remain separate acceptance work.

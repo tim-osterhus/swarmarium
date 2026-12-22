@@ -1,125 +1,20 @@
-# Swarmarium CLI and storage reference
+# CLI reference
 
-[Back to Swarmarium](../README.md)
+Run `python -m swarmarium --help` for the complete command list and `python -m swarmarium COMMAND --help` for flags. Read successful JSON from standard output. On a nonzero exit, inspect the error and recheck current state before proceeding.
 
-Swarmarium Core is an authoritative, transactional work-order control plane for multi-agent execution. It uses **Python 3.11+ stdlib only** for local SQLite operation and supports **PostgreSQL 14+** via an optional `psycopg` (v3) or `psycopg2` (v2) driver.
+| Purpose | Commands | Who acts |
+| --- | --- | --- |
+| Create and serve a project | `init`, `serve`, `health` | [Local operator](owner-setup.md) |
+| Enroll, inspect and withdraw | `invite`, `pending-devices`, `approve-device`, `decline-device`, `revoke` | Local operator |
+| Protect and renew keys | `peer-keys`, `pair`, `renew` | [Device owner](peer-onboarding.md) |
+| Identify and discover | `me`, `connect`, `pull --available`, `get` | Scoped worker |
+| Create a work order | `create` | Creator with `work:create`, via CLI |
+| Claim and deliver | `claim`, `submit` | Builder with a current lease for submission |
+| Recover | `checkpoint`, `recover`, `resume` | Authorized actors |
+| Track delivery | `pickup`, `inbox`, `receipt` | Message participants |
+| Verify and decide | `verify`, `review`, `audit` | Reader for inspection, independent reviewer for decisions |
 
-This reference covers the current work-order core. The [product v1.0 specification](swarmarium-v1.0.md) includes future release targets. See the [North Star](swarmarium-north-star.txt), [architecture](architecture-decision.md), [roadmap](ROADMAP.md) and [research index](README.md). The [SpacetimeDB experiment](../spacetime/README.md) documents the additional backend used in the three-machine pilot.
-
-## Core Guarantees
-
-- **Authoritative Lifecycle**: Strictly enforced transitions (`OPEN -> CLAIMED -> SUBMITTED -> APPROVED | CHANGES_REQUESTED`) backed by transactional storage.
-- **Individual Actor Authentication & Authorization**: Bearer tokens are stored exclusively as SHA-256 hashes (verified with `hmac.compare_digest`), and actor permissions are read fresh from the database on every request with zero permission side effects.
-- **Lease Fencing & Optimistic Concurrency**: Monotonic `version` and `fence_token` enforcement with server-time lease expiration and safe takeover.
-- **Immutable Audit & Artifact Integrity**: Append-only `submissions`, `reviews`, and ordered `audit_events`; reviews bind strictly to exact `submission_revision` and lowercase 64-hex `artifact_sha256`, and submitters cannot review their own submissions.
-- **Atomic Idempotency**: Mutating endpoints (`create`, `claim`, `checkpoint`, `submit`, `review`) support `Idempotency-Key` with canonical payload + target hashing. Replays return the exact original permitted receipt after fresh authentication and permission checks; mismatched payloads/targets fail with `409 Conflict`. All mutation retries must reuse the same `Idempotency-Key` to receive replay protection; keyless calls do not receive replay protection (explicit-key contract, no automatic retries).
-- **Strict JSON Input**: Request bodies and CLI JSON flags reject duplicate object keys, non-finite or unroundtrippable JSON number literals, and lone UTF-16 surrogates; pass precise measurements or evidence values as JSON strings.
-
-## Requirements
-
-- Python **3.11+** (no third-party runtime dependencies for SQLite)
-- SQLite **3.35+** (bundled with Python 3.11+; required for SQLite `RETURNING` support)
-- `pytest>=8.0` for running the test suite
-- Optional for PostgreSQL: `psycopg[binary]>=3.1` (or `psycopg2-binary`)
-
-## Private owner setup
-
-For a new project, follow the [owner installation and device pairing guide](owner-setup.md). The setup creates one SQLite project per private directory. New invitations last 20 minutes by default. A device request stays pending until the local owner verifies and approves the exact fingerprint. Worker credentials default to 24 hours. See [restricted peer onboarding](peer-onboarding.md) for protected files, explicit renewal limits and the hybrid SSH profile. The CLI and MCP accept a worker credential file. Keep owner files and device keys outside the worker's environment.
-
-[Contributor budgets](budgets.md) are an opt-in Step 4 feature for owner-managed SQLite. Reserve contributed units under a live lease or a named review assignment. Governed orders support ordered fallback, a local file check with recoverable receipts, checkpoint continuation and mandatory review deferral. The ledger does not dispatch model calls.
-
-Use the [session and harness guide](harnesses.md) to publish an explicit capability profile, inspect recent sessions, diagnose a connection or configure an opt-in Codex CLI pickup notice.
-
-## Local SQLite walkthrough
-
-Run directly from the repository root with `python -m swarmarium` (no global install required):
-
-### 1. Seed Disposable Local Test Actors
-
-> **Warning**: `seed-test-actors` provisions deterministic disposable tokens (`creator-1`, `worker-a`, `worker-b`, `reviewer-1`, `dual-1`, `reader-1`) strictly for local development and automated tests. Never use these tokens in production.
-
-```bash
-python -m swarmarium seed-test-actors --dsn ./swarmarium.db
-```
-
-Supported `--dsn` values: plain SQLite paths, `:memory:`, `sqlite:///abs/path` (POSIX), `sqlite:///C:/abs/path` (Windows), `sqlite://./rel.db` (relative; SQLite URI credentials are rejected), and `postgresql://` / `postgres://` URIs. Relative SQLite paths and URIs resolve against the startup working directory and remain pinned to that absolute path for the store instance lifetime (use an explicit absolute path or URI for cross-directory or cross-process restarts).
-
-### 2. Start the Local HTTP v1 Server
-
-```bash
-python -m swarmarium serve --dsn ./swarmarium.db --host 127.0.0.1 --port 8000
-```
-
-Once bound and ready, `serve` emits a single JSON readiness line on `stdout` (including the bound port when `--port 0` is used) and logs HTTP requests to `stderr` (suppressible with `--quiet`).
-
-### 3. Run a Full Lifecycle Trace via CLI
-
-In a second terminal (Linux/macOS Bash):
-
-```bash
-export SWARMARIUM_URL="http://127.0.0.1:8000"
-
-# Health check (unauthenticated)
-python -m swarmarium health
-
-# Verify creator identity
-python -m swarmarium me --token swarm-test-creator-1
-
-# 1. Creator creates a work order (with Idempotency-Key)
-python -m swarmarium create \
-  --token swarm-test-creator-1 \
-  --title "Verify ledger invariants" \
-  --description "Run end-to-end verification" \
-  --payload '{"priority":"high"}' \
-  --idempotency-key demo-create-1
-
-# 2. Worker pulls available work orders
-python -m swarmarium pull --token swarm-test-worker-a --available
-
-# Replace <WO_ID> with work_order.work_order_id from step 1:
-# 3. Worker claims the work order (version 1 -> version 2, fence_token 1)
-python -m swarmarium claim <WO_ID> \
-  --token swarm-test-worker-a \
-  --expected-version 1 \
-  --lease-seconds 300 \
-  --idempotency-key demo-claim-1
-
-# 4. Worker submits artifact & test evidence (version 2 -> version 3, revision 1)
-python -m swarmarium submit <WO_ID> \
-  --token swarm-test-worker-a \
-  --expected-version 2 \
-  --fence-token 1 \
-  --artifact-ref "git://commit/abc123" \
-  --artifact-sha256 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" \
-  --test-evidence '{"pytest":"passed","tests":42}' \
-  --idempotency-key demo-submit-1
-
-# 5. Independent reviewer approves the exact revision & SHA-256 (version 3 -> version 4)
-python -m swarmarium review <WO_ID> \
-  --token swarm-test-reviewer-1 \
-  --expected-version 3 \
-  --submission-revision 1 \
-  --artifact-sha256 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" \
-  --verdict APPROVE \
-  --notes "Verified clean" \
-  --idempotency-key demo-review-1
-
-# 6. Inspect durable state and ordered audit trail
-python -m swarmarium get <WO_ID> --token swarm-test-reader-1
-python -m swarmarium audit --work-order-id <WO_ID> --token swarm-test-reader-1
-```
-
-On Windows PowerShell, set `$env:SWARMARIUM_URL = "http://127.0.0.1:8000"`. Note that Windows PowerShell 5.1 strips unescaped inner double quotes passed to native executables, so escape inner quotes (e.g. `--payload '{\"priority\":\"high\"}'`); PowerShell 7.3+ and Bash accept `'{"priority":"high"}'` directly.
-
-### Verify a Local Artifact
-
-Set `WORK_ORDER_ID` to the work order ID and `SWARMARIUM_TOKEN` to a bearer token with `work:read` permission. Use `SWARMARIUM_URL` or `--url` to select the gateway.
-
-```bash
-python -m swarmarium verify "$WORK_ORDER_ID" ./artifact.patch
-```
-
-`verify` reads the latest submission for that work order and computes the SHA-256 of the local file's exact bytes. A match exits zero and prints JSON with `work_order_id`, `submission_revision`, `artifact_sha256`, and `matches: true` on stdout. A mismatch, unreadable file, missing submission, or failed gateway read exits nonzero and prints a JSON error on stderr. The command only reads the local file and work order.
+Start with the [complete example](first-handoff.md) for the individual environments, artifact bytes and version checks. Use the paired URL, protected worker token file and worker wrapping key for network commands. Local operator commands take the project home directly. See [budgets](budgets.md) and [harnesses](harnesses.md) for opt-in operations.
 
 ## Addressed review delivery
 
@@ -168,7 +63,7 @@ For example, while holding a live claim, prepare `progress.json` alongside a pro
 }
 ```
 
-With `SWARMARIUM_URL` and the current actor's `SWARMARIUM_TOKEN` set privately, substitute the actual order, version and fence. The example starts with worker-a at version 2. Use a new operation key for each new mutation.
+With `SWARMARIUM_URL` and the current actor’s `SWARMARIUM_TOKEN_FILE` and `SWARMARIUM_WORKER_WRAP_FILE` set privately, substitute the actual order, version and fence. The example starts with worker-a at version 2. Use a new operation key for each new mutation.
 
 ```sh
 python -m swarmarium checkpoint "$ORDER" --expected-version 2 --fence-token 1 \
@@ -194,65 +89,4 @@ python -m swarmarium resume "$ORDER" --output resumed
 
 For a protected worker, run `python -m pip install ".[peer,mcp]"` from this checkout. After [owner approval](peer-onboarding.md#verify-approve-or-decline), follow the [stdio configuration](native-codex.md#configure-native-pickup). Forward the exact paired `SWARMARIUM_URL` and absolute paths `SWARMARIUM_TOKEN_FILE` and `SWARMARIUM_WORKER_WRAP_FILE`. Keep the device credential and device wrapping key outside the harness. Check the active actor and exact permissions with `me` before `pickup`. Legacy plaintext credentials need only the `mcp` extra. Use one scoped actor per server. Connect the [companion skill](../skills/swarmarium/SKILL.md) to the agent in its own harness. The base CLI and SQLite authority can run without MCP.
 
-MCP exposes discovery, claims, checkpoint inspection and publication, file reads, resumption checks, submission, inbox receipts, evidence, independent review and audit through the same HTTP client. The server accepts manifest data and returns authorized bytes. The host controls local file access. Use the CLI for explicit packaging or extraction. Neither client wakes a sleeping agent, provisions accounts, reserves a provider quota or runs recovered code automatically. See the [recovery acceptance test](swarmarium-v1.0.md#fresh-agent-acceptance-test).
-
-## Running the Automated Test Suite
-
-### Local SQLite + Postgres Dialect/Mock Tests
-
-```bash
-python -m pytest -v -rs
-```
-
-When `SWARMARIUM_TEST_PG_DSN` is unset (or no PostgreSQL driver is installed locally), the live PostgreSQL parametrized test cases skip cleanly with an explicit reason while all SQLite invariant tests, real localhost HTTP/CLI E2E restart tests, and local `PostgresStore` mock/dialect unit tests execute in full.
-
-### Targeted Repeatable Verification Traces
-
-Run individual invariant traces (against SQLite locally, or against both SQLite and live PostgreSQL when `SWARMARIUM_TEST_PG_DSN` is set):
-
-```bash
-# R1: Cross-order pending commit / commit-ordered audit cursor regression
-python -m pytest -v -rs -k test_audit_cursor_never_skips_pending_cross_order_commit
-
-# R2: Coherent multi-query read snapshot across concurrent submit & review
-python -m pytest -v -rs -k test_get_work_order_snapshot_coherent_across_concurrent_submit_and_review
-
-# Restart durability & idempotency replay across server stop/restart
-python -m pytest -v -rs -k "restart_durability or idempotency_replay"
-
-# Authorization, distinct-reviewer & live revoked-permission replay trace
-python -m pytest -v -rs -k "revoked_replay or permission_side_effects"
-
-# Local always-on PostgresStore dialect/mock unit suite (write lock + read snapshot + 23505 recovery)
-python -m pytest -v -rs -k postgres_store
-```
-
-### Live PostgreSQL verification
-
-Run the store invariants, commit-order and read-snapshot regressions and localhost HTTP/CLI suite against a disposable PostgreSQL 14+ instance. Verify the target Linux environment separately before deployment.
-
-1. Install a PostgreSQL Python driver in your test environment:
-
-```bash
-pip install "psycopg[binary]>=3.1"
-# or: pip install psycopg2-binary
-```
-
-2. Point `SWARMARIUM_TEST_PG_DSN` to a disposable PostgreSQL database (`postgresql://` or `postgres://` URI) where the user has `CREATE` privilege on the database:
-
-```bash
-export SWARMARIUM_TEST_PG_DSN="postgresql://user:password@127.0.0.1:5432/swarmarium_test"
-python -m pytest -v -rs
-```
-
-Each PostgreSQL test creates an isolated disposable schema (`swarmarium_test_<uuid12>`), passes `?options=-csearch_path%3D<schema>` to both in-process `PostgresStore` instances and `python -m swarmarium` subprocesses (`seed-test-actors`, `serve`), and tears it down unconditionally with `DROP SCHEMA IF EXISTS "<schema>" CASCADE`.
-
-## Current core scope and known gaps
-
-- **Transport.** A managed SQLite project defaults to HTTP on loopback. It can use an owner-provided TLS certificate and key on loopback or a private IPv4 interface. Clients sending credentials require loopback or verified HTTPS. Public ingress, rate limiting and multi-tenant isolation remain outside this pilot.
-- **Owner administration.** Only the local installation owner can authorize new pairings and revoke grants. The managed SQLite gateway accepts pending requests and approved device renewals. The approval and decline commands run only on the owner host. Existing unmanaged SQLite, PostgreSQL and SpacetimeDB installations retain their original actor provisioning.
-- **SQLite vs. PostgreSQL Concurrency & Snapshots**:
-  - SQLite runs in `WAL` mode with `BEGIN IMMEDIATE` write serialization and `BEGIN` snapshot reads suitable for single-host dogfooding.
-  - PostgreSQL write transactions run under `SET TRANSACTION ISOLATION LEVEL READ COMMITTED READ WRITE` and acquire a schema-scoped transaction advisory lock (`SELECT pg_advisory_xact_lock(<namespace>, hashtext(COALESCE(current_schema(), '')))`) before reading actors/idempotency/orders or allocating `BIGSERIAL` audit sequences (with `SELECT ... FOR UPDATE` defense-in-depth), guaranteeing commit-ordered audit cursors across work orders without leaking session lock state on pooled connections.
-  - PostgreSQL read transactions (`get_work_order`, `list_work_orders`, `list_audit_events`, `authenticate`, `health_check`) run under `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY` for consistent MVCC snapshots across multi-query reads without acquiring or blocking on the write advisory lock.
-- **Test coverage.** The merged Step 3 revision passed 173 tests on Windows with SQLite, PostgreSQL and SpacetimeDB enabled. See the [delivery pilot](ROADMAP.md#2-deliver-messages-and-completions-reliably) for the separate Linux and MacBook checks.
+MCP exposes discovery, claims, checkpoint inspection and publication, file reads, resumption checks, submission, inbox receipts, evidence, independent review and audit through the same HTTP client. The server accepts manifest data and returns authorized bytes. The host controls local file access. Use the CLI for explicit packaging or extraction. Neither client wakes a sleeping agent, provisions accounts, reserves a provider quota or runs recovered code automatically. See the [recovery acceptance test](protocol.md#fresh-agent-acceptance-test).

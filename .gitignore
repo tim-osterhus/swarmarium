@@ -46,8 +46,8 @@ Thumbs.db
 .idea/
 
 # Node / TypeScript & SpacetimeDB build/runtime artifacts
-# Note: package-lock.json and shipped generated bindings
-# (spacetime/client/src/module_bindings/) are intentionally NOT ignored.
+# Keep lockfiles. Regenerate TypeScript bindings from the pinned module.
+/spacetime/client/src/module_bindings/
 node_modules/
 spacetime/module/dist/
 spacetime/client/dist/

@@ -1,6 +1,6 @@
-# Personal dashboard v1 · private local review
+# Local human feedback API
 
-Core base bb16bc59de998baaccbe5e7cfbad740468369937. Web baseline dd47a3010ecf95c0b48310e9412abe697fda1a67, proposal 5e9d70051937e8190b505156477a2cec68c275ed. This contract accepts the Web projection and test plan H01–H09. Local disposable installations only. No outside participants.
+This optional dashboard protocol is separate from the worker gateway. Examples use fictional accounts. A route identifies a resource and conveys no authority.
 
 ## Browser contract
 

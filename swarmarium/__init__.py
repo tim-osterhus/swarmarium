@@ -1,4 +1,4 @@
-"""Swarmarium core v1.0 authority package."""
+"""Swarmarium authority package."""
 
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ from .models import (
 )
 from .store import AuthorityStore, PostgresStore, SqliteStore, default_clock_ms, open_store
 
-__version__ = "1.0.0"
+__version__ = "0.1.0"
 
 __all__ = [
     "__version__",

@@ -1,4 +1,4 @@
-"""Shared pytest fixtures for Swarmarium core v1.0 tests.
+"""Shared pytest fixtures for Swarmarium core protocol tests.
 
 Provides:
 - Parametrized `backend_dsn` over ["sqlite", "postgres", "spacetimedb"] with:

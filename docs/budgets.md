@@ -1,6 +1,6 @@
 # Contributor budgets
 
-The Step 4 implementation lets an enrolled worker **reserve a declared quantity** before attempting a work-order operation. The project checks its cumulative cap, the contributor's offer and the live lease in one SQLite write transaction. The ledger makes no model calls. Using the ledger is opt-in. It cannot limit spending by unrelated processes or enforce provider billing.
+Opt-in budgeting lets an enrolled worker **reserve a declared quantity** before attempting a work-order operation. The project checks its cumulative cap, the contributor's offer and the live lease in one SQLite write transaction. The ledger makes no model calls. Using the ledger is opt-in. It cannot limit spending by unrelated processes or enforce provider billing.
 
 ## Who holds what
 
@@ -103,4 +103,4 @@ python -m swarmarium budget-execute "$ORDER" --file "$INPUT" --operation-id "$op
 
 When a required participant is offline, missing a grant or out of capacity, the result is `deferred`. A known allowance reset or lease expiry supplies `retry_at_ms` as the earliest time to recheck. Unknown availability returns null. A reset still needs a fresh contribution. Review counts, the roster and family requirements remain unchanged. The ledger relies on local device statements about identity and usage.
 
-See the [acceptance plan](ROADMAP.md#4-delegate-within-each-contributors-limits) for the separate independent-owner and natural provider-interruption tests.
+See the [acceptance plan](ROADMAP.md) for the separate independent-owner and natural provider-interruption tests.

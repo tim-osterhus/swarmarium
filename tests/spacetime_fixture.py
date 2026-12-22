@@ -1,8 +1,8 @@
 """Isolated SpacetimeDB v2.17.0 standalone & CLI fixture helpers for pytest.
 
 Design invariants:
-- Uses ONLY pinned local SpacetimeDB v2.17.0 binaries (defaulting to
-  `F:/swarmarium/spacetime-runtime/engine-2.17.0/` or `SWARMARIUM_STDB_BIN_DIR`).
+- Uses ONLY pinned local SpacetimeDB v2.17.0 binaries (set `SWARMARIUM_STDB_BIN_DIR`
+  or install in the sibling `spacetime-runtime/engine-2.17.0/` directory).
 - Keeps ALL persisted engine data, ephemeral JWT keys, isolated CLI config
   (`--config-path`, `--root-dir`), and engine logs strictly OUTSIDE the git
   repository (defaulting to `<repo-parent>/spacetime-runtime/run-integration/`
@@ -103,8 +103,6 @@ def resolve_stdb_binaries() -> SpacetimeBinaries | None:
     if env_dir:
         candidate_dirs.append(Path(env_dir))
     candidate_dirs.append(REPO_ROOT.parent / "spacetime-runtime" / "engine-2.17.0")
-    if os.name == "nt":
-        candidate_dirs.append(Path("F:/swarmarium/spacetime-runtime/engine-2.17.0"))
 
     for directory in candidate_dirs:
         cli_p = directory / f"spacetimedb-cli{exe_suffix}"

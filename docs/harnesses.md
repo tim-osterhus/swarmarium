@@ -40,9 +40,8 @@ The hook uses a pseudonym derived from the URL, actor and local session identifi
 | Delivery | Evidence required | Current qualification |
 | --- | --- | --- |
 | Pull | Read pending work after disconnect, verify the pin, acknowledge explicitly | Passed with installed clients and three native Codex App Server processes |
-| Next turn | A trusted native hook adds the fixed hint to the next owner-started turn | [Trusted native dispatch passed](native-codex.md) with Codex CLI 0.177.3 and loopback model input. No receipt or real model action inferred |
-| Active steering | An active session consumes a mid-turn message with observable evidence | Test driver delivered a hint within one active turn. No automatic steering by Swarmarium |
-| Idle wake | A stopped or idle harness resumes on an authorized event and reconciles delivery | An explicit driver started an idle turn and resumed a stopped thread. Automatic wake remains unqualified |
+| Next turn | A trusted hook adds a fixed hint | The owner starts the turn and checks the inbox |
+| Experimental activation | The owner opts into a specific target | See [activation](activation.md) for limits and failure handling |
 
 ## Gateway and dashboard contract
 
@@ -59,33 +58,4 @@ Run `python -m swarmarium connect` from a trusted local client. The probe uses a
 
 Authenticated `GET /v1/sessions` returns `{"sessions": [...]}`. Display the returned `updated_at_ms` and `expires_at_ms` as server timestamps. Treat all labels as untrusted plain text. Empty results mean no current advertisements. A legacy gateway may reject the directory operation even when connected. Clear cached project data on access denial. Never copy a worker token into a public site or diagnostic report.
 
-The local Web connection view exercised all six states through a server-side probe. In Chromium the identity disappeared on expiry, revocation and outage, and keyboard focus stayed on the check button. The browser contacted only the local application. This covers connection status. A session directory view still needs its own browser check.
-
 The owner adapter posts `session_id` and `capabilities` to `/v1/sessions` and posts only `session_id` to `/v1/sessions/withdraw`. IDs use 1–64 ASCII letters, digits, underscores or hyphens. MCP exposes `list_sessions` for discovery. It cannot edit the profile through a session tool.
-
-## Single-operator isolation rehearsal
-
-One operator may use two separate OS logins or devices, each with a private Codex home, its own local login if needed, a distinct Swarmarium member, device key and scoped worker. A second provider account is optional. Use a public-safe fixture and a restricted route. Leave one invitation unused, revoke it and verify refusal of a late pairing. Pair a fresh grant, deny a claim by the reviewer, reconnect after observation and revoke one device while the other still collects its completion. Keep provider credentials and any usage observations local to each account. Do not force an allowance interruption.
-
-This demonstrates isolation and revocation under one operator. Independent consent, custody and the ability to refuse work require a second operator. The [native test](native-codex.md) covers grant separation on one Windows host. In a separate control, a Windows verifier was denied creation and lost access before the Omarchy Codex MCP worker acknowledged its completion. When comparing two provider logins, check only the active account locally and report a match or mismatch. A matching account is a test precondition. The project authenticates the enrolled device and worker. Separate billing, limits and actual model usage need their own evidence.
-
-On December 20, 2026 the designated second login matched locally on the MacBook. The outbound Darwin verifier recovered an observed request, checked 18 files and six test inputs and issued one approval after replay. The Omarchy worker reported 22 passing tests. After reviewer revocation, Omarchy acknowledged the decision through native Codex MCP. Windows verified cleanup and measured 15.563 seconds from creation to acknowledgment. No inference ran. One person controlled the two logins. Keep the following acceptance check open.
-
-## Three-machine acceptance
-
-The rehearsal can demonstrate transport and recovery with one owner. For the actual exit check, record who controls the process, credential custody, refusal and revocation on each machine. Use an isolated project and a public-safe fixture. Obtain consent before sharing any material.
-
-| Machine | Owner and harness | Required evidence |
-| --- | --- | --- |
-| Windows | Owner A operates the gateway and a short-lived creator | Create the order, then exit the lead process. Leave only the authority running |
-| Omarchy | Owner A operates a Codex CLI worker with its own scoped credential | Discover and claim after lead exit, run the authorized checks, submit retrievable bytes and collect the decision |
-| MacBook | Owner B operates a separately controlled fixed-purpose verifier, or another approved harness | Connect outbound, pair locally, independently verify original bytes and issue the decision under a reviewer-only grant |
-
-The two participants may exchange machine roles. A different OS account is useful only if the second person actually controls it. A second owner must be free to decline an initial offer, choose when to start, withhold local data and stop their worker. Do not share the Windows owner's SSH login. Use a restricted forward or verified private HTTPS. Send only the scoped invitation through an approved channel. Keep pairing, device keys and provider logins local. Neither owner needs a second model provider.
-
-1. Offer the test and demonstrate refusal without a claim or model call. Issue a fresh invitation for the accepted run and revoke any unused offer. Record explicit consent separately from the project label.
-2. Independently pin the package and checks. Verify the actual harness versions and delivery modes. Do not count a CLI and an MCP binding to the same agent as two harnesses.
-3. Keep the lead offline from order creation through completion pickup. Require an allowed handoff and a rejected out-of-scope operation. Reconnect after observation, verify the exact revision and file contents, acknowledge and decide. Replay the decision and require one audit event.
-4. Rotate the worker credential, confirm stale access fails, then revoke the device. Check directory removal, denied access and denied renewal. Retain redacted timestamps and operator attestations. No review implies merge, spending or deployment authority.
-
-A deterministic verifier qualifies only the fixed procedure it executes. To claim two independent **agent** harnesses, repeat with two distinct owner-operated agent runtimes. Keep this distinction in the evidence even if both use Codex. Do not force quota exhaustion or substitute a different provider to complete a test.

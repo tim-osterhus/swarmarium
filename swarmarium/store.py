@@ -169,7 +169,7 @@ def _is_sqlite_busy_error(exc: sqlite3.OperationalError) -> bool:
 
 
 class AuthorityStore:
-    """Base transactional authority store implementing Swarmarium v1.0 invariants."""
+    """Base transactional authority store implementing Swarmarium protocol invariants."""
 
     _placeholder: str = "?"
     _row_lock_clause: str = ""

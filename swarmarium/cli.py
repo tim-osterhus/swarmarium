@@ -1,4 +1,4 @@
-"""Stdlib CLI for Swarmarium core v1.0 authority."""
+"""Stdlib CLI for Swarmarium authority."""
 
 from __future__ import annotations
 
@@ -213,7 +213,7 @@ def _add_dsn_flags(parser: argparse.ArgumentParser) -> None:
 def build_parser() -> _JsonArgumentParser:
     root = _JsonArgumentParser(
         prog="swarmarium",
-        description="Swarmarium core v1.0 explicit-pull authority CLI.",
+        description="Swarmarium explicit-pull authority CLI.",
     )
     _add_api_client_flags(root)
 

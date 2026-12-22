@@ -1,6 +1,6 @@
 """Transactional store invariant tests (SQLite + live PostgreSQL + local PG dialect/mock).
 
-Covers ratified Swarmarium core v1.0 requirements 1-11 at the AuthorityStore layer.
+Covers ratified Swarmarium core protocol requirements 1-11 at the AuthorityStore layer.
 """
 
 from __future__ import annotations
