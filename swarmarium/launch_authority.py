@@ -129,7 +129,9 @@ def _validate_policy(policy):
     budgets._amount(policy["reset_at_ms"], "reset_at_ms", 1)
     budgets._amount(policy["min_ram_mb"], "min_ram_mb", 1)
     validate_strict_int(policy["max_seconds"], "max_seconds", min_value=1, max_value=300)
-    validate_strict_int(policy["max_turns"], "max_turns", min_value=1, max_value=1)
+    # The opt-in T3 owner may fund up to two additional ordinary messages.
+    ceiling = 3 if policy["profile"] == "t3-local-v1" else 1
+    validate_strict_int(policy["max_turns"], "max_turns", min_value=1, max_value=ceiling)
     _require(policy["unit"] == "requests" and policy["tools"] == list(auth.EXECUTION), "INVALID_POLICY")
 
 
@@ -194,15 +196,16 @@ def admit(store, launch_id, policy, *, available_ram_mb, capable):
         _require(seconds >= 1, "LAUNCH_EXPIRED")
         result, _ = store._claim_in_txn(conn, actor, wo, wo.version, seconds)
         claimed = result["work_order"]
-        budgets.check_capacity(conn, key, offer, 1)
+        amount = policy["max_turns"]
+        budgets.check_capacity(conn, key, offer, amount)
         attempt = uuid.uuid4().hex
         reservation = {
             "operation_id": attempt, "work_order_id": wo.work_order_id, "model": request["model"],
-            "unit": "requests", "amount": 1, "pool": key[1], "reset_at_ms": key[2],
+            "unit": "requests", "amount": amount, "pool": key[1], "reset_at_ms": key[2],
             "expected_version": claimed["version"], "fence_token": claimed["fence_token"],
         }
-        conn.execute("INSERT INTO budget_operations VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, NULL, NULL)",
-                     (attempt, *key, actor.actor_id, wo.work_order_id, canonical_json(reservation), now))
+        conn.execute("INSERT INTO budget_operations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)",
+                     (attempt, *key, actor.actor_id, wo.work_order_id, canonical_json(reservation), amount, now))
         expires = min(deadline, claimed["lease_expires_at_ms"])
         grant = auth._issue(store, conn, actor, expires, auth.EXECUTION, {
             "member_id": row["member_id"], "device_id": row["device_id"], "launch_id": launch_id,
@@ -292,9 +295,14 @@ def _revoke(store, conn, launch):
 
 
 def _finish(store, conn, launch, actual):
-    validate_strict_int(actual, "actual", min_value=0, max_value=1)
-    _require(actual == int(launch["turn_id"] is not None), "USAGE_MISMATCH")
-    _require(not launch.get("submission") or actual == 1, "USAGE_MISMATCH")
+    validate_strict_int(actual, "actual", min_value=0, max_value=launch["policy"]["max_turns"])
+    if launch["policy"]["profile"] == "t3-local-v1":
+        sends = launch.get("t3_sends", [])
+        _require(actual == len(sends) and all(s.get("run") for s in sends), "USAGE_MISMATCH")
+        _require((sends[0]["run"] if sends else None) == launch["turn_id"], "USAGE_MISMATCH")
+    else:
+        _require(actual == int(launch["turn_id"] is not None), "USAGE_MISMATCH")
+    _require(not launch.get("submission") or actual >= 1, "USAGE_MISMATCH")
     if launch["state"] in _FINAL:
         _require(launch.get("actual") == actual, "SETTLEMENT_CONFLICT")
         return launch

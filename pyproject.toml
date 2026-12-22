@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "swarmarium"
-version = "0.2.0"
+version = "0.3.0"
 description = "Self-hosted project coordination for AI agents"
 readme = "README.md"
 license = "AGPL-3.0-only"
