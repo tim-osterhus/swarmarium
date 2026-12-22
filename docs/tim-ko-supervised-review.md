@@ -25,10 +25,10 @@ printf '%s\n' '{"project":"Glass Orchard","brief":"Return Home after reopening t
 owner status
 ```
 
-4. From the local operator's private terminal, stage the mapping **disabled** with the owner locator. The example grants a 15-minute window starting when staged. Use an integer from 1 to 3600 seconds. There is no renewal or deadline reset on resume. The one-hour limit is a supervised exercise choice. Use a physical terminal without recording and keep the input out of arguments, history and files.
+4. From the local operator's private terminal, stage the mapping **disabled** with the owner locator. The example grants 72 hours (259200 seconds) starting when staged. Stage just before the agreed start. Use an integer from 1 through 259200 seconds. Individual sessions last at most 15 minutes. The reviewer may reopen the workspace until the original deadline. Returning or signing in again never extends it. Use a physical terminal without recording and keep the input out of arguments, history and files.
 
 ```sh
-"$PY" -I -c 'import getpass,json; ask=getpass.getpass; print(json.dumps(dict(identity={k:ask(k+" ") for k in ("issuer","audience","email","subject")},locator=ask("Owner locator "),seconds=900)))' | owner review-stage
+"$PY" -I -c 'import getpass,json; ask=getpass.getpass; print(json.dumps(dict(identity={k:ask(k+" ") for k in ("issuer","audience","email","subject")},locator=ask("Owner locator "),seconds=259200)))' | owner review-stage
 owner review-status
 ```
 

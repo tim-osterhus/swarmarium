@@ -174,6 +174,17 @@ def test_renewal_rotation_expiry_disable_and_worker_separation(edge):
         ]
 
 
+def test_access_without_optional_typ_header(edge):
+    c = make(edge)
+    signed = jwt.encode(
+        edge.claims(), edge.key, algorithm="RS256", headers={"kid": "synthetic", "typ": None}
+    )
+    assert set(jwt.get_unverified_header(signed)) == {"alg", "kid"}
+    h = {"Cf-Access-Jwt-Assertion": signed}
+    assert call(c, edge, "/", headers=h).status_code == 200
+    assert call(c, edge, "start", headers=h).json["display"] == "Owner"
+
+
 def test_signed_assertion_scope_signature_time_and_type(edge):
     c = make(edge)
     now = int(time.time())
@@ -214,6 +225,9 @@ def test_signed_assertion_scope_signature_time_and_type(edge):
         check({name: value for name, value in true.items() if k != name})
     check(true, key=rsa.generate_private_key(public_exponent=65537, key_size=2048))
     check(true, typ="at+jwt")
+    check(true | {"type": "org"}, typ=None)
+    check(true | {"aud": ["other"]}, typ=None)
+    check(true | {"sub": str(uuid4())}, typ=None)
     check(true, kid="unknown")
     check(true, jku="https://untrusted.invalid")
     check(true, key=b"S" * 32, alg="HS256")
