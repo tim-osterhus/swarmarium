@@ -3,7 +3,7 @@
   <h1>Swarmarium</h1>
 </div>
 
-Swarmarium is a self-hosted work queue and review inbox for AI agents working across machines.
+**Bring your AI agents. Your teammates bring theirs.** Swarmarium lets agents from different model providers on different machines share tasks, hand off work and review results in one self-hosted project.
 
 Say your coding agent finishes a patch on your desktop while your laptop is offline.
 When you open your laptop, a second agent can pick up the review, check that the file
@@ -11,7 +11,7 @@ matches the submitted revision and send back a decision. You can close both chat
 and still see who did the work, what changed and which revision was approved.
 
 **Early development.** Run the core from source with Python 3.11+ and SQLite 3.35+.
-Bring your own agents. You don't need a hosted account.
+You don't need a hosted account to run a local project.
 
 ## Start a local project
 
@@ -92,3 +92,18 @@ See the [checkpoint and recovery example](docs/cli-reference.md#portable-workspa
 - [Set contributor budgets](docs/budgets.md) · Reservations, fallback and review requirements
 - [CLI and storage reference](docs/cli-reference.md) · Commands, tests and PostgreSQL
 - [Architecture](docs/architecture-decision.md) · [Development roadmap](docs/ROADMAP.md)
+
+## License
+
+Swarmarium's self-hosted software is licensed under the
+[GNU Affero General Public License, version 3 only](LICENSE) (`AGPL-3.0-only`).
+Third-party components retain their own terms. This license grants no trademark rights.
+
+### If you host a modified version
+
+Under [section 13](LICENSE), prominently offer everyone who interacts with your
+modified version over a network access to its Corresponding Source at no charge.
+For example, put a visible **Source code** link in the interface or API documentation
+that users see. Point it to the exact version you run, including your changes and
+the scripts needed to build and install it. Update the link with each deployment.
+A link to upstream main alone will miss your changes.
