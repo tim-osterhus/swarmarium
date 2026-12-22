@@ -22,18 +22,47 @@ def drive(adapter, lid, available_ram_mb):
     if state != "running" or not adapter._token:
         return state
     deadline = time.monotonic() + adapter._owned(lid)["policy"]["max_seconds"]
-    while time.monotonic() < deadline:
+    pending_until = None
+    delay = 0.1
+    while True:
         row = adapter._owned(lid)
+        if row["state"] == "held":
+            return "held"
         if row["state"] != "running":
             return adapter.reconcile(lid)
-        run = row["t3_sends"][-1].get("run")
+        now = time.monotonic()
+        remaining = min(deadline - now, (row["expires_at_ms"] - adapter.store._now_ms()) / 1000)
+        last = row["t3_sends"][-1]
+        run = last.get("run")
         if not run:
-            return "unconfirmed_delivery"
-        info = adapter.client.call("t3_thread_wait", threadId=row["thread_id"], runId=run, timeoutMs=2000)
+            # A separate message process owns this send. Retain the worker
+            # grant while waiting for its receipt, without resending or polling T3.
+            if pending_until is None:
+                pending_until = now + 30
+            wait = min(remaining, pending_until - now)
+            if wait <= 0:
+                current = auth.hold(
+                    adapter.store, lid, row["attempt_id"], pending_t3_request=last["request"]
+                )
+                if current["state"] == "held":
+                    adapter._token = None
+                    return "held"
+                continue
+            time.sleep(min(wait, delay))
+            delay = min(1.0, delay * 2)
+            continue
+        pending_until = None
+        if remaining <= 0:
+            return adapter.cancel(lid)
+        info = adapter.client.call(
+            "t3_thread_wait",
+            threadId=row["thread_id"],
+            runId=run,
+            timeoutMs=max(1, min(2000, int(remaining * 1000))),
+        )
         require(info["threadId"] == row["thread_id"] and info["runId"] == run, "wrong_run")
         if not info["timedOut"]:
-            adapter.service(lid)
-    return adapter.cancel(lid)
+            adapter.service(lid, expected_sends=row["t3_sends"])
 
 
 def main(argv=None):

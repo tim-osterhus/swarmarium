@@ -357,9 +357,14 @@ def cancel_local(store, launch_id):
         return _cancel(store, conn, _get(conn, launch_id))
 
 
-def hold(store, launch_id, attempt_id):
+def hold(store, launch_id, attempt_id, *, pending_t3_request=None):
     with store._transaction(write=True) as conn:
         launch = _attempt(conn, launch_id, attempt_id)
+        if pending_t3_request is not None:
+            # A late receipt or cancellation may have won the transaction.
+            last = launch["t3_sends"][-1]
+            if launch["state"] != "running" or last.get("run") or last["request"] != pending_t3_request:
+                return launch
         _require(launch["state"] not in _FINAL)
         _revoke(store, conn, launch)
         if launch.get("uncertain"):
@@ -422,13 +427,22 @@ def execution_operation(store, conn, actor, me, operation, data):
     if operation == "get_work_order":
         return {"work_order": assignment | {"title": wo.title, "description": wo.description}}
     _require(state in ("hinting", "running"), "HINT_REQUIRED")
+    evidence = validate_payload_dict(data["test_evidence"], "test_evidence", allow_none=False, allow_empty=False)
+    if launch["policy"]["profile"] == "t3-local-v1":
+        # Under the same write lock as send reservation and the submission.
+        # Steering can change the transcript without changing the run ID.
+        sends = launch.get("t3_sends", [])
+        proof = evidence.get("worker")
+        _require(isinstance(proof, dict) and sends and sends[-1].get("run")
+                 and proof.get("run") == sends[-1]["run"]
+                 and proof.get("send_history") == hash_request({"sends": sends}), "T3_SEND_CHANGED")
     reviewer = launch["policy"]["reviewer_actor_id"]
     result, _ = store._submit_in_txn(
         conn, actor, wo, validate_strict_int(data["expected_version"], "expected_version", min_value=1),
         validate_strict_int(data["fence_token"], "fence_token", min_value=1),
         validate_non_empty_str(data["artifact_ref"], "artifact_ref", max_length=2048),
         validate_sha256(data["artifact_sha256"]),
-        validate_payload_dict(data["test_evidence"], "test_evidence", allow_none=False, allow_empty=False),
+        evidence,
         reviewer, None,
     )
     receipt = {key: result["submission"][key] for key in ("work_order_id", "revision", "artifact_sha256")}

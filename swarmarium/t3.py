@@ -17,6 +17,7 @@ from . import launch_authority as ledger
 from . import orchestration as auth
 from .models import (
     AuthorizationError,
+    ConflictError,
     NotFoundError,
     SwarmariumError,
     hash_request,
@@ -184,6 +185,8 @@ class T3:
                 )
 
     def _read(self, row, *, recover=False):
+        if not recover and row.get("t3_sends"):
+            require(row["t3_sends"][-1].get("run"), "delivery_pending")
         tid = row["thread_id"]
         require(tid, "unknown_thread")
         self._scope(tid)
@@ -431,7 +434,7 @@ class T3:
             ledger._save(self.store, conn, current, current["state"])
             return dict(last)
 
-    def service(self, lid):
+    def service(self, lid, *, expected_sends=None):
         """Accept only a completed, attributable worker RPC on the bound thread.
 
         A pickup call releases exactly the pinned assignment into this thread.
@@ -439,8 +442,22 @@ class T3:
         can be inferred from status, the operator's messages or other text.
         """
         row = self._owned(lid)
+        sends = row.get("t3_sends", [])
+        if expected_sends is not None and (row["state"] != "running" or sends != expected_sends):
+            return None
         require(self._token and row["state"] == "running", "not_bound")
-        view = self._read(row)
+        if not sends or not sends[-1].get("run"):
+            return None
+        try:
+            view = self._read(row)
+        except Hold:
+            # A newly delivered message can be visible in T3 before the
+            # local receipt commits. Only a changed journal warrants a recheck.
+            if self._owned(lid)["t3_sends"] != sends:
+                return None
+            raise
+        if self._owned(lid)["t3_sends"] != sends:
+            return None
         state = view["thread"]
         if state["activeRunId"] is not None:
             return None
@@ -449,8 +466,12 @@ class T3:
             state["status"] == "completed" and rid and row["t3_sends"][-1]["run"] == rid,
             "unfinished_worker",
         )
-        messages = [i for i in view["items"] if i["runId"] == rid and i["type"] == "assistant_message"]
-        require(messages, "no_worker_message")
+        messages = [
+            i
+            for i in view["items"]
+            if i["runId"] == rid and i["type"] in {"user_message", "assistant_message"}
+        ]
+        require(messages and messages[-1]["type"] == "assistant_message", "no_worker_message")
         item = messages[-1]
         require(
             item["sourceThreadId"] == tid
@@ -515,16 +536,22 @@ class T3:
         else:
             require(row["acknowledged_at_ms"] is not None, "unacknowledged")
             text = command["text"]
-            self._call(
-                "submit_work_order",
-                work_order_id=oid,
-                expected_version=row["version"],
-                fence_token=row["fence_token"],
-                artifact_ref="inline:t3-text",
-                artifact_sha256=_digest(text),
-                test_evidence={"text": text, "worker": proof},
-                idempotency_key=_digest(raw),
-            )
+            proof["send_history"] = hash_request({"sends": sends})
+            try:
+                self._call(
+                    "submit_work_order",
+                    work_order_id=oid,
+                    expected_version=row["version"],
+                    fence_token=row["fence_token"],
+                    artifact_ref="inline:t3-text",
+                    artifact_sha256=_digest(text),
+                    test_evidence={"text": text, "worker": proof},
+                    idempotency_key=_digest(raw),
+                )
+            except ConflictError as exc:
+                if exc.code != "T3_SEND_CHANGED":
+                    raise
+                return None
             self._token = None
         return proof
 

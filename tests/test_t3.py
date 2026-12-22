@@ -542,3 +542,161 @@ def test_revocation_before_assignment_releases_no_work(rig):
     with pytest.raises(Hold):
         rig.t.service(rig.lid)
     assert len(rig.sim.items) == 2 and not rig.row().get("submission")
+
+
+@pytest.mark.parametrize("window", ["before_wait", "after_wait", "receipt_at_deadline"])
+def test_owner_keeps_worker_during_pending_update(rig, monkeypatch, window):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from swarmarium import t3_owner
+
+    rig.start()
+    pickup(rig)
+    other = rig.reopen()
+    token = rig.t._token
+    original = rig.sim.call
+    in_flight, release = Event(), Event()
+    sleeps = []
+    future = None
+
+    def send():
+        nonlocal future
+        future = pool.submit(other.message, rig.lid, "follow-up", "hello")
+        assert in_flight.wait(10)
+
+    def outside(name, **data):
+        if name == "t3_thread_send":
+            result = original(name, **data)
+            in_flight.set()  # T3 saw the update, but the CLI hasn't committed its receipt.
+            assert release.wait(10)
+            return result
+        if name == "t3_thread_wait" and rig.sim.runs[-1]["status"] == "running":
+            if future is None:
+                send()
+            else:
+                assert future.done()
+                answer(rig, "submit", text="updated")
+        return original(name, **data)
+
+    def pause(seconds):
+        assert 0 < seconds <= 1
+        sleeps.append(seconds)
+        assert rig.t._token == token
+        if window != "receipt_at_deadline":
+            release.set()
+            assert future.result(10)["delivery"] == "steered"
+
+    previous_hold = auth.hold
+
+    def at_hold(*args, **kwargs):
+        assert window == "receipt_at_deadline"
+        release.set()
+        assert future.result(10)["delivery"] == "steered"
+        return previous_hold(*args, **kwargs)
+
+    monkeypatch.setattr(t3_owner, "time", SimpleNamespace(monotonic=lambda: sum(sleeps), sleep=pause))
+    monkeypatch.setattr(auth, "hold", at_hold)
+    monkeypatch.setattr(rig.sim, "call", outside)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            if window != "after_wait":
+                send()
+                assert rig.t.service(rig.lid) is None
+            assert t3_owner.drive(rig.t, rig.lid, 8192) == "closed"
+        finally:
+            release.set()
+    assert sleeps and len(rig.sim.runs) == 2
+    assert sum(name == "t3_thread_send" for name, _ in rig.sim.calls) == 3
+    assert rig.row()["actual"] == 3 and rig.row()["submission"]["revision"] == 1
+    assert rig.row()["submission"]["artifact_sha256"] == hashlib.sha256(b"updated").hexdigest()
+
+
+@pytest.mark.parametrize("limit", [30, 1.25])
+def test_unresolved_update_holds_without_retry_or_settlement(rig, monkeypatch, limit):
+    from swarmarium import t3_owner
+
+    rig.start()
+    pickup(rig)
+    token = rig.t._token
+    sleeps = []
+    monkeypatch.setattr(
+        t3_owner, "time", SimpleNamespace(monotonic=lambda: sum(sleeps), sleep=sleeps.append)
+    )
+    original = rig.sim.call
+
+    def lost(name, **data):
+        if name == "t3_thread_send":
+            count = len(rig.sim.calls)
+            if limit < 30:
+                start = rig.row()["expires_at_ms"] - int(limit * 1000)
+                monkeypatch.setattr(rig.store, "_now_ms", lambda: start + round(sum(sleeps) * 1000))
+            assert t3_owner.drive(rig.t, rig.lid, 8192) == "held"
+            assert len(rig.sim.calls) == count
+            raise TimeoutError
+        return original(name, **data)
+
+    monkeypatch.setattr(rig.sim, "call", lost)
+    with pytest.raises(TimeoutError):
+        rig.reopen().message(rig.lid, "follow-up", "hello")
+    assert sum(sleeps) == pytest.approx(limit)
+    assert rig.row()["state"] == "held" and rig.row()["uncertain"]
+    assert rig.t._token is None
+    with pytest.raises(AuthenticationError):
+        auth.scoped_call(rig.store, token, "me", {})
+    with pytest.raises(Hold, match="delivery_unknown"):
+        rig.reopen().reconcile(rig.lid)
+    assert len(rig.row()["t3_sends"]) == 3 and not rig.row().get("submission")
+    with rig.store._transaction() as conn:
+        assert conn.execute("SELECT actual FROM budget_operations").fetchall() == [(None,)]
+
+
+@pytest.mark.parametrize("window", ["before_read", "after_read", "before_commit", "same_run"])
+def test_superseded_answer_cannot_commit(rig, monkeypatch, window):
+    from copy import deepcopy
+
+    rig.start()
+    pickup(rig)
+    answer(rig, "submit", text="obsolete")
+    other = rig.reopen()
+    read, call = rig.sim.call, rig.t._call
+
+    def update():
+        assert other.message(rig.lid, "follow-up", "hello")["delivery"] == "started"
+
+    def interleaved_read(name, **args):
+        if name == "t3_thread_read":
+            monkeypatch.setattr(rig.sim, "call", read)
+            if window == "before_read":
+                update()
+            view = deepcopy(read(name, **args))
+            if window == "after_read":
+                update()
+            return view
+        return read(name, **args)
+
+    def interleaved_commit(name, **args):
+        if name == "submit_work_order" and window in ("before_commit", "same_run"):
+            monkeypatch.setattr(rig.t, "_call", call)
+            if window == "same_run":
+                # Model a stale terminal snapshot while the same run accepts a steer.
+                rig.sim.runs[-1]["status"] = "running"
+                assert other.message(rig.lid, "follow-up", "hello")["delivery"] == "steered"
+            else:
+                update()
+        return call(name, **args)
+
+    monkeypatch.setattr(rig.sim, "call", interleaved_read)
+    monkeypatch.setattr(rig.t, "_call", interleaved_commit)
+    assert rig.t.service(rig.lid) is None
+    assert rig.row()["state"] == "running" and not rig.row().get("submission")
+    assert not rig.store.list_pending_inbox(rig.reviewer)["messages"]
+    if window == "same_run":
+        rig.sim.runs[-1]["status"] = "completed"
+        with pytest.raises(Hold, match="no_worker_message"):
+            rig.t.service(rig.lid)
+    answer(rig, "submit", text="current")
+    rig.sim.items[-1]["itemId"] = "current-answer"
+    assert rig.t.service(rig.lid)["run"] == ("run2" if window == "same_run" else "run3")
+    assert rig.t.reconcile(rig.lid) == "closed"
+    assert rig.row()["submission"]["artifact_sha256"] == hashlib.sha256(b"current").hexdigest()
