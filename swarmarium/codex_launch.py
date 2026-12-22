@@ -143,7 +143,7 @@ def _ram_mib():
 class Scratch:
     """Owner-local files for exactly one attempt. Never clear a foreign lock."""
 
-    def __init__(self, cfg, attempt):
+    def __init__(self, cfg, attempt, *, staging_binding=None, allow_legacy=False):
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", attempt):
             raise Hold("invalid_attempt")
         self.attempt = attempt
@@ -154,9 +154,14 @@ class Scratch:
         self.token = self.root / "worker.token"
         self.wrap = self.root / "worker.wrap"
         self.lock_owned = self.root_owned = False
+        self.legacy_lock = (self.attempt + "\n").encode("ascii")
+        self.lock_payload = self.legacy_lock
+        if staging_binding is not None:
+            self.lock_payload += ("sqlite-staging-v1:" + staging_binding + "\n").encode("ascii")
+        self.allow_legacy = allow_legacy
 
     def _create_lock(self):
-        payload = (self.attempt + "\n").encode("ascii")
+        payload = self.lock_payload
         created = None
         try:
             with open_new_private_file(self.lock) as stream:
@@ -213,16 +218,20 @@ class Scratch:
 
     def _owned_lock(self):
         require_private(self.lock)
-        expected = (self.attempt + "\n").encode("ascii")
         info = self.lock.lstat()
         with self.lock.open("rb") as stream:
-            if (info.st_nlink != 1 or not os.path.samestat(info, os.fstat(stream.fileno()))
-                    or stream.read(len(expected) + 1) != expected):
+            if info.st_nlink != 1 or not os.path.samestat(info, os.fstat(stream.fileno())):
                 raise Hold("local_writer_changed")
+            content = stream.read(len(self.lock_payload) + 1)
+        if content != self.lock_payload:
+            if content != self.legacy_lock:
+                raise Hold("local_writer_changed")
+            if not self.allow_legacy:
+                raise Hold("local_cleanup_closure_unproven")
         return info
 
     def clean(self, *, unlock):
-        if not self.lock_owned:
+        if not self.lock_owned or (not os.path.lexists(self.lock) and not os.path.lexists(self.root)):
             return True
         lock_info = self._owned_lock()
         if self.root_owned and os.path.lexists(self.root):
@@ -308,6 +317,30 @@ def _track_turn(store, launch, native, delivery_id, turn_id, deadline, cfg, path
     raise Hold("native_turn_closure_unproven")
 
 
+def _staging_binding(store, cfg):
+    path = Path(store.path)
+    if not path.is_absolute():
+        return None
+    info = path.stat()
+    if not info.st_ino:
+        return None
+    identity = [cfg["generation"], str(path), info.st_dev, info.st_ino]
+    return hashlib.sha256(wire_json(identity).encode("ascii")).hexdigest()
+
+
+def _stage(store, scratch, launch, cfg):
+    # The writer lock lasts only through local filesystem work. A competing
+    # owner cancellation or recovery cannot overtake a live staging writer.
+    with store._transaction(write=True) as conn:
+        row = conn.execute(
+            "SELECT record FROM launches WHERE launch_id=? AND attempt_id=?",
+            (launch["launch_id"], launch["attempt_id"]),
+        ).fetchone()
+        if row is None or json.loads(row[0])["state"] != "admitted":
+            raise Hold("local_staging_inactive")
+        return scratch.stage(cfg, launch["token"], launch["me"])
+
+
 def run(store, path, launch_id, *, zero_turn=True, transport_factory=AppServer, available_ram=_ram_mib):
     """Run an approved attempt once. Restart never re-enters native transport."""
     cfg = registration(path)
@@ -320,6 +353,7 @@ def run(store, path, launch_id, *, zero_turn=True, transport_factory=AppServer, 
     if transport_factory is AppServer and (os.name != "posix" or
             cfg["platform"] != ("macos" if sys.platform == "darwin" else sys.platform)):
         raise Hold("isolated_stdio_unsupported")
+    staging_binding = _staging_binding(store, cfg)
     launch = authority.admit(store, launch_id, policy, available_ram_mb=available_ram(), capable=True)
     deadline = time.monotonic() + min(
         policy["max_seconds"], (cfg["expires_at_ms"] - now_ms()) / 1000,
@@ -327,13 +361,13 @@ def run(store, path, launch_id, *, zero_turn=True, transport_factory=AppServer, 
     )
     attempt_id = launch["attempt_id"]
     args = store, launch_id, attempt_id
-    scratch = Scratch(cfg, attempt_id)
+    scratch = Scratch(cfg, attempt_id, staging_binding=staging_binding)
     transport = native = None
     process_entered = create_entered = proven_empty = hint_entered = False
     actual = None
     reason = "zero_turn_proven" if zero_turn else "native_activity_closed"
     try:
-        mcp = scratch.stage(cfg, launch["token"], launch["me"])
+        mcp = _stage(store, scratch, launch, cfg)
         if registration(path) != cfg:
             raise Hold("local_registration_changed")
         authority.begin_dispatch(*args)
@@ -427,18 +461,25 @@ def run(store, path, launch_id, *, zero_turn=True, transport_factory=AppServer, 
 
 
 def cleanup(store, path, launch_id):
-    """Recover the local files of an already settled, previously dispatched writer."""
+    """Recover the local files of an already settled writer."""
     candidate = authority.inspect_launch(store, launch_id)
-    if (candidate["state"] not in {"cancelled", "closed"} or candidate.get("dispatched") is not True
-            or type(candidate.get("actual")) is not int or candidate["actual"] not in {0, 1}):
+    dispatched = candidate.get("dispatched") is True
+    actual = candidate.get("actual")
+    if (candidate["state"] not in {"cancelled", "closed"} or not candidate["attempt_id"]
+            or type(actual) is not int or actual not in {0, 1}
+            or (not dispatched and (actual != 0 or candidate["state"] != "cancelled"
+                                   or candidate["thread_id"] is not None or candidate.get("uncertain")))):
         raise Hold("local_cleanup_closure_unproven")
     cfg = _registration_file(path)
     _check_policy(candidate, cfg)
     _private_roots(cfg, path)
-    scratch = Scratch(cfg, candidate["attempt_id"])
-    # The same SQLite authority serializes live cleanup and owner recovery.
-    # A different launch cannot acquire the home lock until this lock is removed.
+    binding = _staging_binding(store, cfg)
+    scratch = Scratch(cfg, candidate["attempt_id"], staging_binding=binding, allow_legacy=dispatched)
+    # Serialize with live staging and normal cleanup on this exact authority.
+    # Pre-dispatch recovery requires the tag produced by that staging path.
     with store._transaction(write=True):
+        if not dispatched and (binding is None or not os.path.lexists(scratch.lock)):
+            raise Hold("local_cleanup_closure_unproven")
         if not os.path.lexists(scratch.lock):
             if os.path.lexists(scratch.root):
                 raise Hold("local_writer_unproven")

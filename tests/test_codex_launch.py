@@ -1,9 +1,12 @@
 """Deterministic native transcripts against the real enrolled SQLite authority."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import sqlite3
+from threading import Event
 from uuid import UUID
 
 import pytest
@@ -496,6 +499,7 @@ def test_owner_recovery_after_settlement_is_idempotent(approved, monkeypatch, ca
 def test_owner_recovery_preserves_unproven_local_state(approved, monkeypatch, changed):
     store, _, launch_id, path, _, _ = approved
     previous, scratch = leave_settled_files(approved, monkeypatch)
+    original_lock = scratch.lock.read_bytes()
     before = {item.name: item.read_bytes() for item in (scratch.token, scratch.wrap)}
     if changed == "lock":
         scratch.lock.write_bytes(b"another-attempt\n")
@@ -522,7 +526,7 @@ def test_owner_recovery_preserves_unproven_local_state(approved, monkeypatch, ch
     if changed == "lock":
         assert scratch.lock.read_bytes() == b"another-attempt\n"
     elif changed != "missing_lock":
-        assert scratch.lock.read_bytes() == (scratch.attempt + "\n").encode("ascii")
+        assert scratch.lock.read_bytes() == original_lock
     assert {item.name: item.read_bytes() for item in (scratch.token, scratch.wrap)} == before
     assert auth.inspect_launch(store, launch_id) == previous
 
@@ -563,9 +567,10 @@ def test_cleanup_never_recovers_unproven_writer_or_crash_gap(approved, monkeypat
         else:
             # A separate owner can cancel while the dispatcher's stage is live.
             assert auth.cancel_local(store, launch_id)["state"] == "cancelled"
+    original_lock = scratch.lock.read_bytes()
     with pytest.raises(Hold, match="local_cleanup_closure_unproven"):
         launch.cleanup(store, path, launch_id)
-    assert scratch.lock.read_bytes() == (scratch.attempt + "\n").encode("ascii")
+    assert scratch.lock.read_bytes() == original_lock
     if state != "held":
         assert scratch.token.is_file() and scratch.wrap.is_file()
 
@@ -655,3 +660,125 @@ def test_failed_initial_write_preserves_changed_lock(approved, monkeypatch, repl
         assert not scratch.lock.samefile(scratch.lock.with_name("initial-writer"))
     else:
         assert scratch.lock.read_bytes() == foreign
+
+
+
+def test_owner_recovers_terminated_predispatch_writer(approved, monkeypatch):
+    store, _, launch_id, path, pin, _ = approved
+    original_stage = launch.Scratch.stage
+
+    def crash_after_stage(self, cfg, grant, scope):
+        original_stage(self, cfg, grant, scope)
+        raise SimulatedCrash
+
+    def crash_skips_final_abort(*args):
+        raise SimulatedCrash
+
+    with monkeypatch.context() as fault:
+        fault.setattr(launch.Scratch, "stage", crash_after_stage)
+        fault.setattr(auth, "abort", crash_skips_final_abort)
+        with pytest.raises(SimulatedCrash):
+            execute(approved, fault, "zero")
+    admitted = auth.inspect_launch(store, launch_id)
+    assert admitted["state"] == "admitted" and not admitted.get("dispatched")
+    scratch = launch.Scratch(pin, admitted["attempt_id"])
+    assert scratch.lock.is_file() and scratch.token.is_file()
+    with pytest.raises(Hold, match="local_cleanup_closure_unproven"):
+        launch.cleanup(store, path, launch_id)
+    settled = auth.cancel_local(store, launch_id)
+    assert settled["state"] == "cancelled" and settled["actual"] == 0
+    assert launch.cleanup(store, path, launch_id) == {"state": "cancelled", "reason": "local_scratch_cleaned"}
+    assert not scratch.lock.exists() and not scratch.root.exists()
+    assert auth.inspect_launch(store, launch_id) == settled
+    with pytest.raises(Hold, match="local_cleanup_closure_unproven"):
+        launch.cleanup(store, path, launch_id)
+    assert not scratch.lock.exists() and not scratch.root.exists()
+
+
+def test_cleanup_cannot_overtake_live_staging(approved, monkeypatch):
+    store, _, launch_id, path, pin, _ = approved
+    original_stage = launch.Scratch.stage
+    begin_dispatch = auth.begin_dispatch
+    staged = Event()
+    release_staging = Event()
+    before_dispatch = Event()
+    release_dispatch = Event()
+
+    def stage(self, cfg, grant, scope):
+        mcp = original_stage(self, cfg, grant, scope)
+        staged.set()
+        assert release_staging.wait(10)
+        return mcp
+
+    def dispatch(*args):
+        before_dispatch.set()
+        assert release_dispatch.wait(10)
+        return begin_dispatch(*args)
+
+    def unexpected_native(*args, **kwargs):
+        pytest.fail("Native process started")
+
+    monkeypatch.setattr(launch.Scratch, "stage", stage)
+    monkeypatch.setattr(auth, "begin_dispatch", dispatch)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        runner = pool.submit(
+            launch.run, store, path, launch_id, transport_factory=unexpected_native, available_ram=lambda: 4096,
+        )
+        try:
+            assert staged.wait(10)
+            current = auth.inspect_launch(store, launch_id)
+            scratch = launch.Scratch(pin, current["attempt_id"])
+            with pytest.raises(Hold, match="local_cleanup_closure_unproven"):
+                launch.cleanup(store, path, launch_id)
+            # A second connection cannot enter cancellation's write transaction
+            # while the original runner holds the staging lifetime guard.
+            contender = sqlite3.connect(store.path, timeout=0)
+            try:
+                with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+                    contender.execute("BEGIN IMMEDIATE")
+            finally:
+                contender.close()
+            assert scratch.lock.is_file() and scratch.token.is_file()
+            release_staging.set()
+            assert before_dispatch.wait(10)
+            settled = auth.cancel_local(store, launch_id)
+            assert settled["actual"] == 0 and not settled.get("dispatched")
+            assert launch.cleanup(store, path, launch_id) == {
+                "state": "cancelled", "reason": "local_scratch_cleaned",
+            }
+            assert not scratch.lock.exists() and not scratch.root.exists()
+        finally:
+            release_staging.set()
+            release_dispatch.set()
+        assert runner.result(timeout=10)["state"] == "cancelled"
+
+
+def test_cancellation_committed_before_guard_prevents_staging(approved, monkeypatch):
+    store, _, launch_id, _, pin, _ = approved
+    admit = auth.admit
+
+    def admit_then_cancel(*args, **kwargs):
+        admitted = admit(*args, **kwargs)
+        assert auth.cancel_local(store, launch_id)["state"] == "cancelled"
+        return admitted
+
+    monkeypatch.setattr(auth, "admit", admit_then_cancel)
+    monkeypatch.setattr(launch.Scratch, "stage", lambda *args: pytest.fail("Started staging after cancellation"))
+    result, transcript = execute(approved, monkeypatch, "zero")
+    assert result == {"state": "cancelled", "reason": "local_staging_inactive"}
+    assert transcript.calls == []
+    state = auth.inspect_launch(store, launch_id)
+    scratch = launch.Scratch(pin, state["attempt_id"])
+    assert not scratch.lock.exists() and not scratch.root.exists()
+
+
+def test_staging_binding_failure_precedes_admission(approved, monkeypatch):
+    store, _, launch_id, path, _, _ = approved
+
+    def missing_authority(*args):
+        raise OSError("synthetic authority stat failure")
+
+    monkeypatch.setattr(launch, "_staging_binding", missing_authority)
+    with pytest.raises(OSError, match="synthetic authority stat failure"):
+        launch.run(store, path, launch_id, transport_factory=lambda *a, **kw: None)
+    assert auth.inspect_launch(store, launch_id)["state"] == "approved"
