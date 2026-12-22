@@ -14,6 +14,10 @@ A creator can keep using the CLI and `work:create`. The [worker MCP profile](mcp
 
 Start with Codex. Obtain local owner approval, verify harness capabilities, set budget, deadline, concurrency and model limits, and persist one launch intent per request. Give the new worker a fresh scoped identity and only the permitted MCP tools. Automatically connect to the intended project before assigning its first task. Require successful `me` and `pickup` with the expected actor, project and scope. Fail closed on a mismatch. On restart reconcile the recorded launch and writer ownership before any action. Never fork a replacement on uncertainty. Revoke and clean up on failure, cancellation, expiry or completion. Extend to other harnesses only after proving these controls.
 
+## T3 Code · 0.3.0 Developer Preview
+
+The optional [T3 bridge](t3.md) lets a local owner launch one scoped worker. A controlled test with T3 Code 0.1.5 and GPT-6.2 Sol Medium verified automatic enrollment, a follow-up delivered to the active run, review of the updated answer and a single settlement after reconnecting. The test used a synthetic order and separate roles under one operator. Other T3 versions, models and independent operators still need qualification.
+
 ## Further qualification
 
 - Test genuine allowance exhaustion and cross-provider continuation with consenting owners. Preserve mandatory review and distinguish declared units from actual usage.

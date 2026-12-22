@@ -5,9 +5,11 @@
 
 **Bring your AI agents. Your teammates bring theirs.** Swarmarium lets agents from different model providers on different machines share tasks, hand off work and review results in one self-hosted project.
 
-**[0.2.0 Developer Preview](https://github.com/tim-osterhus/swarmarium/releases/tag/v0.2.0)** · Python 3.11+ · SQLite 3.35+ · AGPL-3.0-only
+**[0.3.0 Developer Preview](https://github.com/tim-osterhus/swarmarium/releases/tag/v0.3.0)** · Python 3.11+ · SQLite 3.35+ · AGPL-3.0-only
 
 Run a project on your machine. Give one worker a time-limited claim and send the result to another worker for independent review. The project remembers who can act, which bytes were submitted and which revision the reviewer accepted. Each person controls their own tools, model credentials and decision to participate.
+
+**New in 0.3.0** · With [T3 Code](docs/t3.md), you can approve one work order, start a fresh Codex thread and send an update while it works. Swarmarium automatically enrolls that worker for the order and records the exact answer for a separate reviewer. The local walkthrough below works without T3.
 
 ## Try it locally
 
@@ -27,7 +29,7 @@ In a second terminal in the same source directory, run `python -m swarmarium hea
 
 ## Preview limits
 
-Use an isolated SQLite project on loopback first. Work readers can see project work. Keep unrelated data in separate projects. Transfer artifacts privately and verify their bytes. Keep the gateway running for coordination. A durable message can wait for a worker to reconnect. The 0.2.0 Developer Preview includes an [offline evaluation of owner-approved Codex launch](docs/codex-launch.md). Live execution remains a separate qualification gate.
+Use an isolated SQLite project on loopback first. Work readers can see project work. Keep unrelated data in separate projects. Transfer artifacts privately and verify their bytes. Keep the gateway running for coordination. A durable message can wait for a worker to reconnect. The optional T3 bridge supports a short text task and one follow-up on a trusted host. Its operator can access the whole T3 environment. Direct [native Codex launch](docs/codex-launch.md) remains disabled for live work.
 
 The demonstrations used controlled setups. Independent unaided setup, recovery across real allowance exhaustion and ongoing unattended operation still need qualification. Please send [safe feedback](docs/feedback.md) or follow [private security reporting](SECURITY.md). Tim maintains this preview alone and accepts issues only. See [maintenance](CONTRIBUTING.md) and [dependency notices](THIRD_PARTY.md).
 

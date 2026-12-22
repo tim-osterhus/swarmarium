@@ -1,6 +1,6 @@
 # Connect a scoped orchestrator
 
-The 0.2.0 Developer Preview adds a scoped MCP profile for creating work orders and following their status on an enrolled SQLite project. Use a dedicated creator identity for each connector. On ordinary worker connections, continue to use the [worker MCP setup](mcp.md).
+Swarmarium provides a scoped MCP profile for creating work orders and following their status on an enrolled SQLite project. Use a dedicated creator identity for each connector. On ordinary worker connections, continue to use the [worker MCP setup](mcp.md).
 
 ## Issue a protected grant
 
@@ -35,7 +35,7 @@ Configure the approved native client's MCP server with the installed environment
 
 Leave `SWARMARIUM_TOKEN` unset. Call `me` and compare the returned scope and tools with the grant. A creation-only grant exposes `me`, `create_work_order` and `work_status`. Use the same `idempotency_key` when retrying the same creation. Read status by the returned `work_order_id`. For fallback, use the [creator CLI](first-handoff.md#creator-opens-the-order) with its separately enrolled creator credential.
 
-The owner can issue a separate grant with `--allow-launch` to exercise `request_worker`, `launch_status` and `cancel_launch` in an isolated evaluation. Each request still requires a local owner decision. See the [experimental Codex lifecycle](codex-launch.md) for the qualification boundary and the `execution` subprofile used by the fixture.
+The owner can issue a separate grant with `--allow-launch` to exercise `request_worker`, `launch_status` and `cancel_launch` in an isolated evaluation. Each request still requires a local owner decision. To run a short live assignment through an approved T3 environment, follow the [T3 Code guide](t3.md). See the [experimental Codex lifecycle](codex-launch.md) for the qualification boundary and the `execution` subprofile used by the fixture.
 
 ## Optional native loopback bridge
 
