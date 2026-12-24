@@ -88,3 +88,49 @@ export const gateway = spacetimedb.procedure(
     }
   }
 );
+
+// Only the local origin's publisher can access the private dashboard. Read
+// all current rows for this single-owner installation, never audit history
+// unless exporting. Apply only deltas under a transactional revision guard.
+export const dashboard = spacetimedb.procedure(
+  { op: t.string(), args: t.string() }, t.string(),
+  (ctx, {op, args}) => ctx.withTx(tx => {
+    const db = tx.db;
+    if (!db.ownerMeta.singleton.find(1)?.ownerIdentity.isEqual(tx.sender)) {
+      return 'denied';
+    }
+    const tables = {
+      owner: db.dashboardOwner, assignments: db.dashboardAssignment,
+      review: db.dashboardReview, sessions: db.dashboardSession,
+    };
+    const rev = db.dashboardRevision.singleton.find(1);
+    const version = rev?.version ?? 0;
+    if (op === 'read' || op === 'export') {
+      const rows = Object.fromEntries(Object.entries(tables).map(([name, table]) =>
+        [name, Object.fromEntries(Array.from(table.iter(), r => [r.id, JSON.parse(r.payload)]))]));
+      const audit = op === 'export'
+        ? Array.from(db.dashboardAudit.iter()).sort((a,b) => Number(a.seq - b.seq))
+            .map(r => ({at: Number(r.at), event:r.event})) : [];
+      return JSON.stringify({version, rows, audit});
+    }
+    if (op !== 'commit') return 'denied';
+    const edit = JSON.parse(args);
+    if (edit.version !== version) return 'conflict';
+    for (const [name,table] of Object.entries(tables)) {
+      for (const [id, row] of Object.entries(edit.changes[name])) {
+        if (row === null) table.id.delete(id);
+        else {
+          const updated = {id, payload: JSON.stringify(row)};
+          if (table.id.find(id)) table.id.update(updated);
+          else table.insert(updated);
+        }
+      }
+    }
+    for (const row of edit.audit) {
+      db.dashboardAudit.insert({seq:0n, at:BigInt(row.at), event:row.event});
+    }
+    if (rev) db.dashboardRevision.singleton.update({singleton:1, version:version+1});
+    else db.dashboardRevision.insert({singleton:1, version:1});
+    return 'ok';
+  })
+);

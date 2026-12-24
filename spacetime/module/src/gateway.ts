@@ -835,8 +835,8 @@ function handleCreateWorkOrder(
   requirePermission(actorRow, permissions, 'work:create');
 
   const idemKey = validateIdempotencyKey(args.idempotency_key);
-  const title = validateNonEmptyStr(args.title, 'title', 500);
-  const description = validateOptionalStr(args.description, 'description', 10_000);
+  const title = validateNonEmptyStr(args.title, 'title');
+  const description = validateOptionalStr(args.description, 'description');
   const payloadJson = validateOpaqueJsonObjectStr(args.payload_json, 'payload', {
     allowNull: true,
     allowEmpty: true,
@@ -1302,7 +1302,7 @@ function handleReviewWorkOrder(
   });
   const artSha = validateSha256(args.artifact_sha256, 'artifact_sha256');
   const verdict = validateVerdict(args.verdict);
-  const notes = validateOptionalStr(args.notes, 'notes', 10_000);
+  const notes = validateOptionalStr(args.notes, 'notes');
 
   const requestHash = sha256Hex(
     JSON.stringify([action, woId, expVer.toString(), subRev.toString(), artSha, verdict, notes])

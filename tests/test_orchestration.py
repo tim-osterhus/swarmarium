@@ -43,7 +43,7 @@ def test_restricted_ownership_and_revocation(project, tmp_path):
         with pytest.raises(AuthorizationError):
             auth.scoped_call(store, token, operation, {})
     for extra in ({"profile": "worker"}, {"payload": {}}, {"description": None},
-                  {"idempotency_key": None}, {"title": "x" * 501}):
+                  {"idempotency_key": None}, {"title": "   "}):
         with pytest.raises(ValidationError):
             auth.scoped_call(store, token, "create_work_order", {"title": "a", "idempotency_key": "bad"} | extra)
     with pytest.raises(AuthenticationError):
@@ -348,12 +348,16 @@ def test_request_identity_owner_decision_and_expiry(project):
     with pytest.raises(ConflictError):
         auth.decide_launch(store, lid, digest, approve=True, policy=policy)
     lid = call(request | {"idempotency_key": "replacement"})["launch_id"]
-    clock.advance(300000)
+    clock.advance(auth.inspect_launch(store,lid)["expires_at_ms"] - store._now_ms())
     assert auth.inspect_launch(store, lid)["state"] == "expired"
     before = auth.inspect_launch(store, lid)["history"]
-    assert auth.scoped_call(store, token, "launch_status", {"launch_id": lid})["state"] == "expired"
+    from swarmarium.models import SwarmariumError
+    # This ordinary request now expires with the creator grant.
+    with pytest.raises(SwarmariumError):
+        auth.scoped_call(store, token, "launch_status", {"launch_id": lid})
     assert auth.inspect_launch(store, lid)["history"] == before
-    assert call(request | {"idempotency_key": "newer"})["state"] == "requested"
+    with pytest.raises(SwarmariumError):
+        call(request | {"idempotency_key": "newer"})
 
 
 @pytest.mark.parametrize("reason", ["cap", "ram", "capable", "session", "policy", "withdrawn", "revoked", "busy"])
@@ -676,3 +680,15 @@ def test_lost_hint_response_reconciles_only_exact_turn(project):
         auth.close_launch(*args, actual=1)
         with restart._transaction() as conn:
             assert conn.execute("SELECT actual FROM budget_operations").fetchall() == [(1,)]
+
+
+def test_scoped_ttl_follows_exact_enrolled_parent(project):
+    store, clock = project
+    pair(store, invite(store,"creator",("work:read","work:create"),agent_ttl=86402))
+    for seconds, expected in ((86401,86401),(86403,86402)):
+        grant = auth.issue_orchestrator(store, "creator", ttl_seconds=seconds)
+        assert grant["expires_at_ms"] == clock() + expected*1000
+    assert auth.issue_orchestrator(store, "creator")["expires_at_ms"] == clock()+3600000
+    clock.advance(86402000)
+    with pytest.raises(AuthenticationError):
+        auth.scoped_call(store,grant["token"],"me",{})

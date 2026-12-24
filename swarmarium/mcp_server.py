@@ -15,6 +15,7 @@ from types import UnionType
 from typing import Any, get_args, get_origin
 
 from .client import SwarmariumAPIError, SwarmariumClient, token_from_env
+from .creator_access import READS as _ORDER_READS
 
 
 _PROFILES = frozenset({"worker", "orchestrator", "execution"})
@@ -40,6 +41,22 @@ class _ScopedProfile:
         if self.profile == "execution":
             fields.update((*_EXECUTION_IDS, "role"))
             allowed = (_EXECUTION_TOOLS,)
+        elif self.profile == "orchestrator" and "read_orders" in scope:
+            fields.add("read_orders")
+            allowed = tuple(item.union(_ORDER_READS) for item in allowed)
+            orders = scope["read_orders"]
+            if (not isinstance(orders, list) or len(orders) < 2
+                    or not all(isinstance(o, dict) and set(o) == {"work_order_id", "generation"}
+                               and isinstance(o["work_order_id"], str) and o["work_order_id"].strip()
+                               and type(o["generation"]) is int and o["generation"] > 0 for o in orders)
+                    or len({o["work_order_id"] for o in orders}) != len(orders)):
+                raise SwarmariumAPIError(0, "MCP_SCOPE_MISMATCH", "Invalid order scopes")
+        elif self.profile == "orchestrator" and "read_order_id" in scope:
+            fields.update(("read_order_id", "read_generation"))
+            allowed = tuple(item.union(_ORDER_READS) for item in allowed)
+            if (not isinstance(scope["read_order_id"], str) or not scope["read_order_id"].strip()
+                    or type(scope.get("read_generation")) is not int or scope["read_generation"] < 1):
+                raise SwarmariumAPIError(0, "MCP_SCOPE_MISMATCH", "Invalid order scope")
         tools = scope.get("tools")
         until = scope.get("expires_at_ms")
         valid = (
@@ -75,10 +92,29 @@ def _add_scoped_tools(scoped: _ScopedProfile, add_tool: Callable[..., None]) -> 
     def me() -> dict[str, Any]:
         return scoped.verify()
 
-    def create_work_order(title: str, idempotency_key: str, description: str = "") -> dict[str, Any]:
+    def create_work_order(title: str, idempotency_key: str, description: str = "", payload: dict[str, Any] | None = None) -> dict[str, Any]:
         return scoped.call("create_work_order", {
             "title": title, "description": description, "idempotency_key": idempotency_key,
+            **({"payload": payload} if payload is not None else {}),
         })
+
+    def project_snapshot(work_order_id: str) -> dict[str, Any]:
+        return scoped.call("project_snapshot", {"work_order_id": work_order_id})
+
+    def list_attention(work_order_id: str) -> dict[str, Any]:
+        return scoped.call("list_attention", {"work_order_id": work_order_id})
+
+    def get_briefing(work_order_id: str, since: dict[str, Any] | None = None) -> dict[str, Any]:
+        return scoped.call("get_briefing", {"work_order_id": work_order_id, "since": since})
+
+    def list_activity(work_order_id: str, since: dict[str, Any] | None = None) -> dict[str, Any]:
+        return scoped.call("list_activity", {"work_order_id": work_order_id, "since": since})
+
+    def get_attention(work_order_id: str, reference: dict[str, Any]) -> dict[str, Any]:
+        return scoped.call("get_attention", {"work_order_id": work_order_id, "reference": reference})
+
+    def get_evidence(work_order_id: str, reference: dict[str, Any]) -> dict[str, Any]:
+        return scoped.call("get_evidence", {"work_order_id": work_order_id, "reference": reference})
 
     def work_status(work_order_id: str) -> dict[str, Any]:
         return scoped.call("work_status", {"work_order_id": work_order_id})
@@ -119,6 +155,12 @@ def _add_scoped_tools(scoped: _ScopedProfile, add_tool: Callable[..., None]) -> 
     for operation, description in (
         (me, "Verify the pinned identity, scope and permitted tools."),
         (create_work_order, "Open a work order with a stable operation key and return its safe status."),
+        (project_snapshot, "Read the one authorized order snapshot."),
+        (list_attention, "List this order’s attention items."),
+        (get_briefing, "Read changes for this order since a scoped cutoff."),
+        (list_activity, "Read this order’s recorded events."),
+        (get_attention, "Resolve an exact attention revision."),
+        (get_evidence, "Read exact approved bytes by revision and digest."),
         (work_status, "Read the safe status of a work order this identity created."),
         (request_worker, "Request one enrolled Codex worker for an authorized order, subject to owner approval."),
         (launch_status, "Read the safe status of a worker request this identity opened."),
@@ -184,7 +226,7 @@ def _create_server(
             for key, value in bound.arguments.items():
                 annotation = operation_signature.parameters[key].annotation
                 origin = get_origin(annotation)
-                accepted = get_args(annotation) if origin is UnionType else (origin or annotation,)
+                accepted = tuple(get_origin(t) or t for t in get_args(annotation)) if origin is UnionType else (origin or annotation,)
                 if type(value) not in accepted:
                     raise ToolError(f"[INVALID_ARGUMENTS] Invalid type for {key}.")
 

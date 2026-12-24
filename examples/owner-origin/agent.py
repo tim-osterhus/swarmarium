@@ -7,11 +7,12 @@ from pathlib import Path
 if __name__ == "__main__":
     release = Path(sys.argv[1]).resolve(strict=True)
     state = Path(sys.argv[2]).resolve(strict=True)
-    if not (state / "owner.sqlite").is_file() or not (release / "origin.pyz").is_file():
-        raise SystemExit("Missing release or state")
+    needed = (state / "owner.sqlite", state / "site.json", release / "origin.pyz")
+    if not all(path.is_file() for path in needed):
+        raise SystemExit("Missing release, state or site.json with the public host")
     plistlib.dump(
         {
-            "Label": "com.swarmarium.tim-ko.origin",
+            "Label": "com.swarmarium.owner.origin",
             "ProgramArguments": [
                 sys.executable,
                 "-I",

@@ -22,11 +22,11 @@ def initialize(store, conn, policy):
     if not isinstance(policy, dict) or set(policy) != {"workers", "reviewers", "input_sha256"}:
         raise ValidationError("INVALID_POLICY", "Specify workers, reviewers and the pinned input")
     validate_sha256(policy["input_sha256"], "input_sha256")
-    members, families = set(), set()
+    members = set()
     for role in ("workers", "reviewers"):
         routes = policy[role]
-        if not isinstance(routes, list) or not 1 <= len(routes) <= 32:
-            raise ValidationError("INVALID_POLICY", "Each role requires 1 to 32 named routes")
+        if not isinstance(routes, list) or not routes:
+            raise ValidationError("INVALID_POLICY", "Each role requires at least one named route")
         for route in routes:
             if not isinstance(route, dict) or set(route) != {"agent_id", "model"}:
                 raise ValidationError("INVALID_POLICY", "Each route needs an agent and model family")
@@ -35,10 +35,9 @@ def initialize(store, conn, policy):
             row = conn.execute("SELECT member_id FROM enrolled_devices WHERE agent_id=?", (agent,)).fetchone()
             if not row:
                 raise ValidationError("INVALID_POLICY", "Enroll every named participant first")
-            if role == "reviewers" and (row[0] in members or route["model"] in families):
-                raise ValidationError("INDEPENDENCE_REQUIRED", "Review requires distinct members and model families")
+            if role == "reviewers" and row[0] in members:
+                raise ValidationError("INDEPENDENCE_REQUIRED", "Review requires distinct members")
             members.add(row[0])
-            families.add(route["model"])
     # Keep the legacy single terminal verdict per revision. Earlier approvals
     # advance the version but neither finalize the order nor emit completion.
     conn.execute("""CREATE TABLE IF NOT EXISTS budget_approvals (

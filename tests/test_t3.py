@@ -132,6 +132,7 @@ class Sim:
                 {
                     "runId": f"run{len(self.runs) + 1}",
                     "model": MODEL,
+                    "executedModel": MODEL,
                     "providerInstanceId": "codex",
                     "status": "running",
                 }
@@ -515,15 +516,15 @@ def test_owner_pump_and_review_pin(rig, monkeypatch):
     assert rig.row()["actual"] == 2 and rig.t.reconcile(rig.lid) == "closed"
 
 
-def test_only_t3_can_request_additional_units(rig):
+def test_policy_can_request_owner_authorized_units(rig):
     from swarmarium import launch_authority
     from swarmarium.models import ValidationError
 
     policy = rig.row()["policy"]
+    launch_authority._validate_policy(policy | {"profile": "native"})
+    launch_authority._validate_policy(policy | {"max_turns": 4})
     with pytest.raises(ValidationError):
-        launch_authority._validate_policy(policy | {"profile": "native"})
-    with pytest.raises(ValidationError):
-        launch_authority._validate_policy(policy | {"max_turns": 4})
+        launch_authority._validate_policy(policy | {"max_turns": 0})
 
 
 def test_failed_preflight_spends_nothing(rig):
@@ -700,3 +701,32 @@ def test_superseded_answer_cannot_commit(rig, monkeypatch, window):
     assert rig.t.service(rig.lid)["run"] == ("run2" if window == "same_run" else "run3")
     assert rig.t.reconcile(rig.lid) == "closed"
     assert rig.row()["submission"]["artifact_sha256"] == hashlib.sha256(b"current").hexdigest()
+
+
+def test_missing_executed_model_does_not_inherit_requested_model(rig):
+    rig.start()
+    answer(rig, "pickup")
+    del rig.sim.runs[0]["executedModel"]
+    with pytest.raises(Hold, match="run_changed"):
+        rig.t.service(rig.lid)
+    assert not rig.row().get("t3_pickup")
+
+def test_populated_owner_project_and_multilingual_text(rig,monkeypatch):
+    original=rig.sim.call
+    def call(name,**args):
+        assert name!="t3_thread_list"
+        result=original(name,**args)
+        if name=="t3_project_read":
+            result.update(scripts=["present"],trackedFolders=["existing"])
+        return result
+    monkeypatch.setattr(rig.sim,"call",call)
+    marker = rig.folder / "existing"
+    marker.write_text("unchanged")
+    rig.start()
+    pickup(rig)
+    answer(rig,"submit",text="fixture")
+    raw="A long answer.\n" + "新しい答え 🌱\n" * 2100
+    rig.sim.items[-1]["text"]=raw
+    assert rig.t.service(rig.lid)["operation"]=="submit"
+    assert rig.row()["submission"]["artifact_sha256"] == hashlib.sha256(raw.encode()).hexdigest()
+    assert marker.read_text()=="unchanged"

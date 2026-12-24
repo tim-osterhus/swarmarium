@@ -1,5 +1,6 @@
 """Read-only activation metadata for enrolled SQLite workers. Never dispatch from the authority."""
 
+import json
 import sqlite3
 
 from . import routing
@@ -79,9 +80,9 @@ def revoke_and_alert(store, *, agent_id=None, device_id=None, message_id=None):
 def snapshot(store, token, body):
     # Track receipts even after ACK removes an item from pending work.
     watch = body.get("watch")
-    if (set(body) != {"watch"} or not isinstance(watch, list) or len(watch) > 100
+    if (set(body) != {"watch"} or not isinstance(watch, list)
             or any(not isinstance(k, str) or not 0 < len(k) <= 128 for k in watch)):
-        raise ValidationError("INVALID_WATCH", "Expected at most 100 tracked work order IDs")
+        raise ValidationError("INVALID_WATCH", "Expected tracked work order IDs")
     with store._transaction() as db:
         project, actor, now = store._session_access_in_txn(db, token)
         agent = actor.actor_id
@@ -92,24 +93,25 @@ def snapshot(store, token, body):
                       member_id=member, device_id=device, agent_id=agent, server_time_ms=now,
                       expires_at_ms=expires, events=[], orders={})
         # No payload, artifact, sender, title or local target is part of the response.
-        tracked = ",".join("?" for _ in watch) or "NULL"
-        rows = db.execute(f"""
+        def pages(cursor):
+            while batch := cursor.fetchmany(100):
+                yield from batch
+
+        rows = list(pages(db.execute("""
             SELECT work_order_id,submission_revision,message_id,kind,observed_at_ms,acknowledged_at_ms
             FROM review_messages WHERE recipient_actor_id=?
               AND ((kind='REVIEW_REQUEST' AND ?) OR (kind='REVIEW_COMPLETED' AND ?))
-              AND (acknowledged_at_ms IS NULL OR work_order_id IN ({tracked}))
-            ORDER BY message_id DESC LIMIT 101""",
-            (agent, actor.has_permission("work:review"), actor.has_permission("work:submit"), *watch)
-        ).fetchall()
-        assigned = db.execute("""
+              AND (acknowledged_at_ms IS NULL OR work_order_id IN (SELECT value FROM json_each(?)))
+            ORDER BY message_id DESC""",
+            (agent, actor.has_permission("work:review"), actor.has_permission("work:submit"), json.dumps(watch))
+        )))
+        assigned = list(pages(db.execute("""
             SELECT work_order_id FROM work_orders w
             WHERE status!='APPROVED' AND json_type(payload_json,'$.resource_policy')='object'
             AND EXISTS (SELECT 1 FROM json_each(w.payload_json, CASE WHEN w.status='SUBMITTED'
                 THEN '$.resource_policy.reviewers' ELSE '$.resource_policy.workers' END) AS route
                 WHERE json_extract(route.value,'$.agent_id')=?)
-            ORDER BY created_at_ms,work_order_id LIMIT 101""", (agent,)).fetchall()
-        if len(rows) > 100 or len(assigned) > 100:
-            raise ConflictError("ACTIVATION_LIMIT", "Use manual pickup for a large watch set")
+            ORDER BY created_at_ms,work_order_id""", (agent,))))
         has_priority = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='activation_priorities'").fetchone()
 
         def priority(key):

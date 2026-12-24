@@ -84,6 +84,13 @@ class SwarmariumAPIError(Exception):
         self.body = body
         super().__init__(f"HTTP {status_code} [{code}]: {message}")
 
+    @property
+    def disconnected(self) -> bool:
+        """The authority was not reached or did not answer. Never a refusal or a revocation."""
+        return self.status_code in (502, 503, 504) or (
+            self.status_code == 0 and self.code == "CONNECTION_ERROR"
+        )
+
     def to_error_envelope(self) -> dict[str, Any]:
         return {
             "error": {

@@ -219,8 +219,8 @@ def administer(path, action, data):
             db.execute("UPDATE owner SET enabled=?", (action == "enable",))
         elif action == "add" and set(data) == {"project", "brief", "criterion"}:
             fields = tuple(data[k] for k in ("project", "brief", "criterion"))
-            for text, limit in zip(fields, (120, 2000, 500)):
-                if not isinstance(text, str) or not text.strip() or len(text) > limit:
+            for text in fields:
+                if not isinstance(text, str) or not text.replace("\ufeff", "").strip():
                     raise ValueError
             locator = secrets.token_hex(16)
             db.execute(
@@ -328,6 +328,8 @@ def session(db, account, operation, data, cookie, binding, deadline, review=None
                 return 409, dict(state="stale"), None
             if data["action"] != "feedback":
                 return 403, dict(state="refused"), None
+            if row["feedback"] == data["text"]:
+                return 200, dict(state="recorded"), None
             if row["feedback"] is not None:
                 return 409, dict(state="duplicate"), None
             if min(deadline, current["expires"]) <= now_ms():

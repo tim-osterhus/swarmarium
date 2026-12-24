@@ -17,12 +17,14 @@ from urllib.parse import parse_qsl, unquote, urlsplit
 
 from swarmarium import activation_view, budgets
 from swarmarium.models import (
+    AuthenticationError,
     StrictJSONDecodeError,
     SwarmariumError,
     WorkOrderStatus,
     parse_strict_json_object,
 )
 from swarmarium.store import AuthorityStore, SqliteStore
+from swarmarium.workspace import MAX_MANIFEST_BYTES
 
 MAX_REQUEST_BODY_BYTES = 1024 * 1024  # 1 MiB
 _EARLY_REJECT_MAX_DRAIN_BYTES = 2 * 1024 * 1024  # 2 MiB bounded drain
@@ -351,7 +353,7 @@ class SwarmariumRequestHandler(BaseHTTPRequestHandler):
         # downstream validation rejects empty/invalid keys with 400.
         return values[0]
 
-    def _read_json_object_body(self) -> dict[str, Any]:
+    def _read_json_object_body(self, limit=MAX_REQUEST_BODY_BYTES) -> dict[str, Any]:
         transfer_encodings = self.headers.get_all("Transfer-Encoding")
         if transfer_encodings:
             normalized = [te.strip().lower() for te in transfer_encodings]
@@ -389,11 +391,11 @@ class SwarmariumRequestHandler(BaseHTTPRequestHandler):
                 "BAD_REQUEST",
                 "Request body must be a non-empty JSON object",
             )
-        if content_length > MAX_REQUEST_BODY_BYTES:
+        if content_length > limit:
             raise _FramingError(
                 400,
                 "BAD_REQUEST",
-                f"Request body exceeds maximum allowed size of {MAX_REQUEST_BODY_BYTES} bytes",
+                f"Request body exceeds maximum allowed size of {limit} bytes",
                 drain_before_close=True,
             )
 
@@ -530,9 +532,18 @@ class SwarmariumRequestHandler(BaseHTTPRequestHandler):
                 raise _FramingError(400, "BAD_REQUEST", "Unexpected scoped request parameters")
             token = self._extract_bearer_token()
             try:
-                body = self._read_json_object_body()
+                limit = MAX_REQUEST_BODY_BYTES
+                if segments[2] in {"peer", "create_work_order", "supervised_intake"} and self.server.owner_body_bytes:
+                    # Authenticate the exact scope before allowing a larger owner-local frame.
+                    from .orchestration import scoped_call
+                    identity = scoped_call(store, token, "me", {})
+                    if segments[2] in identity["tools"]:
+                        limit = self.server.owner_body_bytes
+                body = self._read_json_object_body(limit)
             except _FramingError as exc:
-                raise _FramingError(exc.status_code, exc.code, "Invalid scoped request",
+                # Only the size refusal is safe and useful to repeat. It contains no request content.
+                raise _FramingError(exc.status_code, exc.code,
+                                    exc.message if exc.drain_before_close else "Invalid scoped request",
                                     drain_before_close=exc.drain_before_close) from None
             from .orchestration import scoped_call
 
@@ -735,7 +746,12 @@ class SwarmariumRequestHandler(BaseHTTPRequestHandler):
                     return 200, store.get_checkpoint(token, work_order_id, version=version)
                 _parse_query_params(query, frozenset())
                 key = self._extract_idempotency_key()
-                body = self._read_json_object_body()
+                # Only an authenticated submitter gets the large frame. The store repeats every check.
+                try:
+                    large = store.authenticate(token).has_permission("work:submit")
+                except AuthenticationError:
+                    large = False
+                body = self._read_json_object_body(MAX_REQUEST_BODY_BYTES + (MAX_MANIFEST_BYTES if large else 0))
                 _validate_allowed_body_fields(body, frozenset({
                     "expected_version", "fence_token", "manifest", "successor_actor_id", "reviewer_actor_id"
                 }))
@@ -849,6 +865,7 @@ class SwarmariumHTTPServer(ThreadingHTTPServer):
         quiet: bool = False,
         tls_context: ssl.SSLContext | None = None,
     ) -> None:
+        self.owner_body_bytes = None
         self.store = store
         self.quiet = quiet
         self.tls_context = tls_context
@@ -890,9 +907,16 @@ def create_server(
     *,
     quiet: bool = False,
     tls_context: ssl.SSLContext | None = None,
+    owner_body_bytes: int | None = None,
 ) -> SwarmariumHTTPServer:
     """Create and bind a SwarmariumHTTPServer (supports port=0 for ephemeral port)."""
-    return SwarmariumHTTPServer((host, port), store, quiet=quiet, tls_context=tls_context)
+    if owner_body_bytes is not None and (
+        host != "127.0.0.1" or type(owner_body_bytes) is not int or owner_body_bytes < MAX_REQUEST_BODY_BYTES
+    ):
+        raise ValueError("Owner framing requires an explicit loopback byte allowance")
+    server = SwarmariumHTTPServer((host, port), store, quiet=quiet, tls_context=tls_context)
+    server.owner_body_bytes = owner_body_bytes
+    return server
 
 
 def serve_until_stopped(

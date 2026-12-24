@@ -1,6 +1,6 @@
 # Developer Preview feedback
 
-[Open an issue](https://github.com/tim-osterhus/swarmarium/issues) with a small synthetic example. Tim welcomes feedback and issues only. Keep [security reports private](../SECURITY.md). Please omit secrets, grant files, project content, raw logs, hostnames, private links, paths and personal identifiers.
+[Open an issue](https://github.com/tim-osterhus/swarmarium/issues) with a small synthetic example. The maintainer welcomes feedback and issues only. Keep [security reports private](../SECURITY.md). Please omit secrets, grant files, project content, raw logs, hostnames, private links, paths and personal identifiers.
 
 ```text
 Title

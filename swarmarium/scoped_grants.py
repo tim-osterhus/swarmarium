@@ -14,6 +14,7 @@ from .store import SqliteStore, _fetchone_dict
 
 ORCHESTRATOR = ("me", "create_work_order", "work_status")
 LAUNCH = ("request_worker", "launch_status", "cancel_launch")
+SUPERVISED = ("me", "supervised_intake", "supervised_outcome", "supervised_read")
 EXECUTION = ("me", "pickup", "get_work_order", "record_receipt", "submit_work_order")
 
 
@@ -21,13 +22,14 @@ def _unauthorized():
     return AuthenticationError("UNAUTHORIZED", "Invalid or expired scoped credential")
 
 
-def _actor(store, conn, agent_id):
+def _actor(store, conn, agent_id, *, now_ms=None):
+    """An enrolled actor that is current, or was at now_ms. A revocation counts whenever it came."""
     row = _fetchone_dict(conn.execute(
         """SELECT a.*, e.member_id, e.device_id, e.agent_expires_at_ms
            FROM actors a JOIN enrolled_devices e ON e.agent_id=a.actor_id
            WHERE a.actor_id=? AND a.active=1""", (agent_id,),
     ))
-    if not row or not store._worker_is_current(conn, agent_id):
+    if not row or not store._worker_is_current(conn, agent_id, now_ms=now_ms):
         raise _unauthorized()
     return store._row_to_actor(row), row
 
@@ -50,11 +52,13 @@ def _issue(store, conn, actor, expires, tools, execution=None):
     return {"grant_id": grant_id, "token": token, "me": me, "expires_at_ms": expires}
 
 
-def issue_orchestrator(store, agent_id, *, allow_launch=False, ttl_seconds=3600):
+def issue_orchestrator(store, agent_id, *, allow_launch=False, ttl_seconds=3600, supervised_only=False):
     """Local owner only. Return the bearer exactly once, for protected storage."""
     validate_actor_id(agent_id)
-    validate_strict_int(ttl_seconds, "ttl_seconds", min_value=1, max_value=86400)
-    if not isinstance(store, SqliteStore) or type(allow_launch) is not bool:
+    # The current enrolled parent is the effective ceiling. No extension on renewal.
+    validate_strict_int(ttl_seconds, "ttl_seconds", min_value=1)
+    if (not isinstance(store, SqliteStore) or type(allow_launch) is not bool
+            or type(supervised_only) is not bool or (allow_launch and supervised_only)):
         raise ValidationError("INVALID_GRANT", "Expected enrolled SQLite and explicit grant options")
     with store._transaction(write=True) as conn:
         store._project_in_txn(conn)
@@ -66,7 +70,8 @@ def issue_orchestrator(store, agent_id, *, allow_launch=False, ttl_seconds=3600)
         conn.execute("""CREATE TABLE IF NOT EXISTS scoped_orders (
             work_order_id TEXT PRIMARY KEY REFERENCES work_orders, creator TEXT NOT NULL REFERENCES actors)""")
         expires = min(row["agent_expires_at_ms"], store._now_ms() + ttl_seconds * 1000)
-        return _issue(store, conn, actor, expires, ORCHESTRATOR + (LAUNCH if allow_launch else ()))
+        tools = SUPERVISED if supervised_only else ORCHESTRATOR + (LAUNCH if allow_launch else ())
+        return _issue(store, conn, actor, expires, tools)
 
 
 def revoke_grant(store, grant_id):
@@ -75,6 +80,15 @@ def revoke_grant(store, grant_id):
         if not conn.execute("UPDATE scoped_grants SET revoked_ms=COALESCE(revoked_ms,?) WHERE grant_id=?",
                             (store._now_ms(), validate_actor_id(grant_id))).rowcount:
             raise NotFoundError("UNKNOWN_GRANT", "Unknown scoped grant")
+        me = json.loads(conn.execute("SELECT identity_json FROM scoped_grants WHERE grant_id=?",
+                                     (grant_id,)).fetchone()[0])
+        if me["profile"] == "participant":
+            from .peer import stop
+            route = json.loads(conn.execute("SELECT route FROM supervised_route").fetchone()[0])
+            stop(store, conn, route, me, "REVOKED")
+        else:
+            from .supervised import stop_affected
+            stop_affected(store, conn, "REVOKED", grant_id=grant_id)
         return {"grant_id": grant_id, "revoked": True}
 
 

@@ -64,9 +64,8 @@ def wire(tmp_path, monkeypatch):
                 self.raw = b'{"id":1,"id":1}'
             return self
 
-        def read(self, limit):
-            assert limit == 1 + t3._MAX
-            return b"x" * limit if server.fault == "large" else self.raw
+        def read(self):
+            return b"x" * (2**20 + 1) if server.fault == "large" else self.raw
 
         def getheader(self, name):
             assert name == "Mcp-Session-Id"
@@ -108,3 +107,14 @@ def test_bad_wire_or_catalog_never_discloses_registration(wire, fault, capsys):
     output = capsys.readouterr().out
     assert list(json.loads(output)) == ["held"] and cfg["bearer"] not in output and str(path) not in output
     assert len(server.calls) <= 1
+
+def test_scope_across_project_pages():
+    class Projects:
+        def call(self, name, **args):
+            if name=="t3_environment_read":
+                return dict(environmentId="normal",serverVersion="0.1.42")
+            if not args.get("cursor"):
+                return dict(projects=[dict(id="sibling")],nextCursor="next")
+            return dict(projects=[dict(id="target",scripts=["present"],trackedFolders=["existing"],
+                                       archivedAt=None,deletedAt=None)], nextCursor=None)
+    assert t3.scope(Projects(),"normal","target")=="0.1.42"

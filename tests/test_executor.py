@@ -248,6 +248,20 @@ def test_corrupt_receipt_cannot_authorize_retry(operation, monkeypatch):
     assert client.requests == []
 
 
+def test_input_above_the_old_checkpoint_cap_executes_once_and_replays(operation, monkeypatch):
+    request, path, _, receipts = operation
+    data = b"\x00binary\xff\n" * 300_000
+    path.write_bytes(data)
+    digest = hashlib.sha256(data).hexdigest()
+    client = Worker()
+    first = executor.execute(client, request, path, digest, receipts)
+    assert first["result"] == {"sha256": digest, "size_bytes": len(data), "newline_count": 300_000}
+    path.unlink()
+    monkeypatch.setattr(executor, "_calculate", _must_not_run)
+    assert executor.execute(client, request, path, digest, receipts) == first | {"replayed": True}
+    assert len(client.requests) == 1
+
+
 def test_private_receipt_directory_can_be_provided(operation):
     _, _, _, directory = operation
     make_private_directory(directory)

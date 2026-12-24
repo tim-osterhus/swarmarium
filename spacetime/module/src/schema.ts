@@ -218,7 +218,22 @@ export const idempotencyRecord = table(
   }
 );
 
+// Private dashboard rows. Keep the browser behind the existing Access origin.
+const dashboardRevision = table({ name: 'dashboard_revision' }, {
+  singleton: t.u8().primaryKey(), version: t.u32(),
+});
+function dashboardTable(name: string) {
+  return table({ name }, { id: t.string().primaryKey(), payload: t.string() });
+}
 const spacetimedb = schema({
+  dashboardRevision,
+  dashboardOwner: dashboardTable('dashboard_owner'),
+  dashboardAssignment: dashboardTable('dashboard_assignment'),
+  dashboardReview: dashboardTable('dashboard_review'),
+  dashboardSession: dashboardTable('dashboard_session'),
+  dashboardAudit: table({ name: 'dashboard_audit' }, {
+    seq: t.u64().primaryKey().autoInc(), at: t.i64(), event: t.string(),
+  }),
   ownerMeta,
   seqCounter,
   actor,

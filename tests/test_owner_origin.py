@@ -385,6 +385,24 @@ def test_waitress_real_loopback_and_jwks(edge, monkeypatch, caplog):
     t = Thread(target=serve)
     t.start()
     try:
+        conn = http.client.HTTPConnection("127.0.0.1", int(listener.effective_port), timeout=4)
+        try:
+            conn.request(
+                "POST",
+                "/owner/v1/start",
+                body=b" " * 16384 + b"{}",
+                headers={
+                    "Host": origin.HOST,
+                    "Cf-Access-Jwt-Assertion": token,
+                    "Origin": origin.ORIGIN,
+                    "Content-Type": "application/json",
+                },
+            )
+            r = conn.getresponse()
+            assert r.status == 200
+            r.read()
+        finally:
+            conn.close()
         for host, signed, status in [
             (origin.HOST, False, 403),
             ("localhost", True, 403),
@@ -418,3 +436,70 @@ def test_waitress_real_loopback_and_jwks(edge, monkeypatch, caplog):
             channel.close()
         assert not listener._map
     assert token not in caplog.text and edge.identity.email not in caplog.text
+
+
+def test_long_owner_assignment_and_exact_feedback(edge, monkeypatch):
+    from io import BytesIO
+    import json
+
+    fields = dict(
+        project=" Project 🧭 " * 200,
+        brief=" Long question\n\n研究⚙ " * 2200,
+        criterion=" Check 🧪\r\n" * 1000,
+    )
+    raw = json.dumps(fields, ensure_ascii=False).encode()
+    assert len(raw) > 16384
+    assert origin.read_command(BytesIO(raw)) == fields
+    for invalid in (raw[:-2], b'{"brief":"a","brief":"b"}', b'{"x":"\\ud800"}'):
+        with pytest.raises(ValueError):
+            origin.read_command(BytesIO(invalid))
+    for field in fields:
+        with pytest.raises(ValueError):
+            store.administer(edge.path, "add", fields | {field: " \ufeff\t"})
+    item = store.administer(edge.path, "add", fields)["locator"]
+    sibling = edge.command({"op": "add"})["locator"]
+    review = store.administer(
+        edge.path, "review-stage", dict(identity=vars(edge.reviewer), locator=item, seconds=1200)
+    )
+    store.administer(edge.path, "review-enable", dict(locator=review["locator"]))
+    client = make(edge)
+    signed = {"Cf-Access-Jwt-Assertion": edge.token(edge.reviewer)}
+    start = call(client, edge, "start", headers=signed)
+    signed["X-Personal-Binding"] = start.json["binding"]
+    view = call(client, edge, "view", headers=signed)
+    (only,) = view.json["assignments"]
+    assert all(only[k] == fields[k] for k in fields)
+    assert sibling.encode() not in view.data
+    body = dict(
+        locator=review["locator"],
+        version=review["version"],
+        action="feedback",
+        text="  Résumé 🌱\n\n続き\r\n" * 3100,
+    )
+
+    def send(**changes):
+        return call(client, edge, "respond", headers=signed, body=body | changes)
+
+    assert send(locator=sibling).status_code == 404
+    assert send(action="approve").status_code == 403
+    assert send(version=body["version"] + 1).json == {"state": "stale"}
+    assert send(text="\ufeff\n").status_code == 400
+    with monkeypatch.context() as patch:
+        patch.setattr(origin.Request, "max_content_length", 1024)
+        limited = send()
+        assert limited.status_code == 413 and limited.json == {"state": "too-large"}
+    assert call(client, edge, "view", headers=signed).json["assignments"][0]["response"] is None
+    assert send().json == {"state": "recorded"}
+    assert send().json == {"state": "recorded"}
+    assert send(text="Other").json == {"state": "duplicate"}
+    owner = make(edge)
+    binding = call(owner, edge, "start").json["binding"]
+    readback = call(
+        owner, edge, "view", headers={"X-Personal-Binding": binding}, body=dict(locator=item)
+    )
+    assert readback.json["assignments"][0]["response"] == {
+        "action": "feedback",
+        "text": body["text"],
+    }
+    store.administer(edge.path, "review-revoke", dict(locator=review["locator"]))
+    assert send().status_code == 403

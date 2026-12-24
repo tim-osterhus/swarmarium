@@ -2,7 +2,7 @@
 from .auth import hash_token
 from .models import (
     AuthorizationError, ValidationError, hash_request, validate_idempotency_key,
-    validate_non_empty_str, validate_optional_str,
+    validate_non_empty_str, validate_optional_str, validate_payload_dict,
 )
 from .scoped_grants import (
     EXECUTION, LAUNCH, ORCHESTRATOR, _enabled, _grant, _owned, _unauthorized,
@@ -50,7 +50,9 @@ def _status(conn, wo):
 
 def _orchestrate(store, conn, actor, grant_id, me, operation, data):
     if operation == "work_status":
-        return _status(conn, _owned(store, conn, actor, data["work_order_id"]))
+        from .research import creator_status
+        wo = _owned(store, conn, actor, data["work_order_id"])
+        return creator_status(store, conn, wo, grant_id, _status(conn, wo))
     key = data.get("idempotency_key")
     if key:
         action = "scoped:" + operation
@@ -59,14 +61,22 @@ def _orchestrate(store, conn, actor, grant_id, me, operation, data):
         if cached:
             return cached.body
     if operation == "create_work_order":
-        title = validate_non_empty_str(data["title"], "title", max_length=500)
+        title = validate_non_empty_str(data["title"], "title")
         if not isinstance(data["description"], str):
             raise ValidationError("VALIDATION_ERROR", "Expected a description string")
-        description = validate_optional_str(data["description"], "description", max_length=10000)
-        body, _ = store._create_in_txn(conn, actor, title, description, {})
+        description = validate_optional_str(data["description"], "description")
+        payload = validate_payload_dict(data["payload"],allow_none=False,allow_empty=False) if "payload" in data else {}
+        if {"resource_policy","supervised_v1"}.intersection(payload):
+            raise ValidationError("INVALID_FIELDS", "Reserved coordination fields")
+        body, _ = store._create_in_txn(conn, actor, title, description, payload)
         oid = body["work_order"]["work_order_id"]
         conn.execute("INSERT INTO scoped_orders VALUES (?, ?)", (oid, actor.actor_id))
-        result = _status(conn, store._load_work_order(conn, oid))
+        from .research import record_origin
+        record_origin(conn, oid, grant_id)
+        from .standing import created
+        wo = store._load_work_order(conn, oid)
+        created(store,conn,grant_id,actor,me,wo)
+        result = _status(conn, wo)
     else:
         from .launch_authority import request_operation
         result = request_operation(store, conn, actor, grant_id, me, operation, data)
@@ -82,7 +92,11 @@ def scoped_call(store, token, operation, data):
     """Authenticate and enforce the operation's entire scope within one transaction."""
     if not isinstance(store, SqliteStore) or not isinstance(token, str) or not token:
         raise _unauthorized()
-    write = operation not in ("work_status", "launch_status", "get_work_order")
+    if operation in ("supervised_intake", "supervised_outcome", "supervised_read"):
+        from .supervised import scoped_creator
+        return scoped_creator(store, token, operation, data)
+    from . import attention, creator_access
+    write = operation not in ("work_status", "launch_status", "get_work_order", "me", *creator_access.READS)
     with store._transaction(write=write) as conn:
         _enabled(store, conn)
         row = conn.execute("SELECT grant_id FROM scoped_grants WHERE token_hash=?", (hash_token(token),)).fetchone()
@@ -90,11 +104,22 @@ def scoped_call(store, token, operation, data):
             raise _unauthorized()
         grant_id = row[0]
         actor, me = _grant(store, conn, grant_id)
+        if operation == "me" or operation in creator_access.READS:
+            me = creator_access.identity(store, conn, grant_id, actor, me)
         if operation not in me["tools"]:
             raise AuthorizationError("PERMISSION_DENIED", "Operation outside this profile")
+        if operation in creator_access.READS:
+            with attention.reading(store, conn):
+                return creator_access.read(store, conn, grant_id, actor, me, operation, data)
+        if me["profile"] == "participant" and operation == "peer":
+            from .peer import action
+            return action(store, conn, grant_id, actor, me, data)
         if isinstance(data, dict) and operation == "create_work_order":
             data = {"description": ""} | data
-        if not isinstance(data, dict) or set(data) != set(_FIELDS[operation].split()):
+        fields=set(_FIELDS[operation].split())
+        if operation=="create_work_order" and isinstance(data,dict) and "payload" in data:
+            fields.add("payload")
+        if not isinstance(data, dict) or set(data) != fields:
             raise ValidationError("INVALID_FIELDS", "Unexpected or missing scoped fields")
         if "idempotency_key" in data and not validate_idempotency_key(data["idempotency_key"]):
             raise ValidationError("INVALID_IDEMPOTENCY_KEY", "A stable request key is required")

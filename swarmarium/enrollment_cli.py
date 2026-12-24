@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import stat
 import tempfile
+import time
 from typing import Any, BinaryIO, Iterator
 
 from .models import StrictJSONDecodeError, parse_strict_json_object
@@ -111,7 +112,15 @@ def replace_private_file(path: Path, data: bytes) -> None:
         with os.fdopen(fd, "wb") as stream:
             require_private(temp_path)
             write_durable(stream, data)
-        os.replace(temp_path, path)
+        for left in range(9, -1, -1):
+            try:
+                os.replace(temp_path, path)
+                break
+            except PermissionError:
+                # Windows refuses while a reader has the old file open for a moment.
+                if os.name != "nt" or not left:
+                    raise
+                time.sleep(0.05)
     except OSError:
         raise EnrollmentFileError("Could not replace a private enrollment file") from None
     finally:

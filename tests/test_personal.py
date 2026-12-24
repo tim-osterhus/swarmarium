@@ -190,7 +190,7 @@ def test_action_versions_and_restart(lab):
     ask = request(lab, "reviewer")
     guest = request(lab, "guest")
     owner = request(lab, "owner")
-    reply = dict(version=1, action="feedback", text="Go to the summary")
+    reply = dict(version=1, action="feedback", text="  長い文 🌱\nRésumé\n" * 3500)
     check(guest("respond", "B", **reply), 403, "refused")
     check(
         guest("respond", "B", version=1, action="acknowledge", text="payload"),
@@ -203,7 +203,7 @@ def test_action_versions_and_restart(lab):
     check(owner("respond", "A", **reply), 403, "refused")
     for field, value in (
         ("text", " "),
-        ("text", "x" * 501),
+        ("text", " \ufeff\n"),
         ("text", False),
         ("version", True),
         ("version", 2**65),
@@ -482,3 +482,17 @@ def test_missing_home_stays_missing_and_missing_identity_denies(lab):
     lab.service.path.rename(lab.service.path.with_suffix(".offline"))
     check(who("view", "A"), 503, "disconnected")
     assert not lab.service.path.exists()
+
+
+def test_real_transport_limit_returns_413_without_recording(lab):
+    ask = request(lab, "reviewer")
+    payload = dict(version=1, action="feedback", text="α🌱" * 1200)
+    lab.app.config["MAX_CONTENT_LENGTH"] = 1024
+    check(ask("respond", "A", **payload), 413, "too-large")
+    assert ask("view", "A").json["assignments"][0]["response"] is None
+    lab.app.config["MAX_CONTENT_LENGTH"] = None
+    check(ask("respond", "A", **payload), 200, "recorded")
+    assert (
+        request(lab, "owner")("view", "A").json["assignments"][0]["response"]["text"]
+        == payload["text"]
+    )

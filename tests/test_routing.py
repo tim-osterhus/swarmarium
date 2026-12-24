@@ -178,7 +178,7 @@ def test_checkpoint_transfer_and_mandatory_votes(pilot, tmp_path):
 
 def test_reviewer_quota_and_independence(pilot):
     p = pilot
-    for reviewers in ([], [route("final", "primary")], [route("first", "alternate")], [REVIEW, REVIEW]):
+    for reviewers in ([], [route("first", "alternate")], [REVIEW, REVIEW]):
         with pytest.raises(ValidationError):
             p.order(reviewers=reviewers)
     p.offer("first")
@@ -315,3 +315,7 @@ def test_governed_claim_and_reservation_race(pilot, same_order):
         "installation_id": p.installation, "pool": offer["pool"], "reset_at_ms": offer["reset_at_ms"],
     })
     assert status == {"active": True, "used": 1, "reserved": 0, "remaining": 0}
+
+def test_owner_selects_same_model_for_distinct_reviewer_and_large_roster(pilot):
+    pilot.order(workers=[route("first", f"option{i}") for i in range(40)] + [route("first","primary")],
+                reviewers=[route("final","primary")])

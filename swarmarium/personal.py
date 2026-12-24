@@ -397,7 +397,7 @@ class Personal:
                     require(not response, 409, "duplicate")
                     text = data["text"]
                     require(
-                        (verb == "feedback" and text.strip() and len(text) <= 500)
+                        (verb == "feedback" and text.replace("\ufeff", "").strip())
                         or (verb == "acknowledge" and text == "")
                     )
                     project.execute(

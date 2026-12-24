@@ -217,7 +217,7 @@ def test_single_versioned_feedback_two_sessions_race_and_retention(lab, caplog):
     for change in (
         dict(text="   \n"),
         dict(text=" \ufeff "),
-        dict(text="é" * 501),
+        dict(text=""),
         dict(text=1),
         dict(text="\ud800"),
         dict(subject="x"),
@@ -234,7 +234,7 @@ def test_single_versioned_feedback_two_sessions_race_and_retention(lab, caplog):
     c2 = client(e)
     b2 = send(e, c2).json["binding"]
     barrier = Barrier(2, timeout=4)
-    d["text"] = "💬" * 500
+    d["text"] = "💬" * 5001
 
     def submit(args):
         barrier.wait()
@@ -246,7 +246,7 @@ def test_single_versioned_feedback_two_sessions_race_and_retention(lab, caplog):
         )
     assert [(r.status_code, r.json["state"]) for r in replies] == [
         (200, "recorded"),
-        (409, "duplicate"),
+        (200, "recorded"),
     ]
     assert e.command({"op": "inspect"})["replies"] == 1
     reopened = client(e)
@@ -255,7 +255,9 @@ def test_single_versioned_feedback_two_sessions_race_and_retention(lab, caplog):
         c.get_cookie(origin.COOKIE, domain=origin.HOST).value,
         domain=origin.HOST,
     )
-    assert send(e, reopened, "respond", d, binding=b).status_code == 409
+    assert send(e, reopened, "respond", d, binding=b).status_code == 200
+    changed = send(e, reopened, "respond", d | dict(text="Changed"), binding=b)
+    assert (changed.status_code, changed.json) == (409, {"state": "duplicate"})
     saved = send(e, reopened, "view", binding=b).json["assignments"][0]
     assert (
         saved["response"] == dict(action="feedback", text=d["text"])

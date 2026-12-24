@@ -5,12 +5,14 @@ import json
 import logging
 import os
 import re
+import stat
 import sys
 from functools import lru_cache
 from importlib.resources import files
 from pathlib import Path
 
 import jwt
+from werkzeug.exceptions import BadRequest, RequestEntityTooLarge
 from werkzeug.wrappers import Request, Response
 
 from .owner_store import (
@@ -24,7 +26,8 @@ from .owner_store import (
     transaction,
 )
 
-HOST = "tim-ko.swarmarium.com"
+# Replaced once at start from the operator's site.json. This reserved name can never be served.
+HOST = "owner.example.invalid"
 ORIGIN = "https://" + HOST
 COOKIE = "__Host-swarmarium-owner"
 PORT = 8789
@@ -33,6 +36,30 @@ FILES = {
     "app.js": "text/javascript",
     "style.css": "text/css",
 }
+
+
+def configure_site(root):
+    """Set the one public name this process answers for from an explicit file."""
+    global HOST, ORIGIN
+    path = root / "site.json"
+    info = path.lstat()
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_uid != os.geteuid()
+        or info.st_mode & 0o077
+    ):
+        raise ValueError("invalid site file")
+    site = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique)
+    label = "[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+    if (
+        not isinstance(site, dict)
+        or set(site) != {"host"}
+        or not isinstance(site["host"], str)
+        or len(site["host"]) > 253
+        or not re.fullmatch(rf"(?:{label}\.)+{label}", site["host"])
+    ):
+        raise ValueError("invalid site")
+    HOST, ORIGIN = site["host"], "https://" + site["host"]
 
 
 def unique(pairs):
@@ -99,7 +126,6 @@ def api(req, db, account, deadline, review):
         or req.mimetype != "application/json"
         or req.headers.get("Sec-Fetch-Site", "same-origin") != "same-origin"
         or len(req.cookies.getlist(COOKIE)) > 1
-        or not 0 < (req.content_length or 0) <= 8192
     ):
         return reply(403, "refused")
     op = req.path.removeprefix("/owner/v1/")
@@ -108,7 +134,9 @@ def api(req, db, account, deadline, review):
     try:
         data = json.loads(req.get_data().decode(), object_pairs_hook=unique)
         json.dumps(data, ensure_ascii=False, allow_nan=False).encode()
-    except (ValueError, RecursionError):
+    except RequestEntityTooLarge:
+        return reply(413, "too-large")
+    except (BadRequest, ValueError, RecursionError):
         return reply(400, "invalid")
     if op == "respond":
         if not (
@@ -122,7 +150,6 @@ def api(req, db, account, deadline, review):
             and isinstance(data["text"], str)
             # A BOM counts as whitespace to the browser's trim() as well.
             and data["text"].replace("\ufeff", "").strip()
-            and len(data["text"]) <= 500
         ):
             return reply(400, "invalid")
     elif data != {} and not (
@@ -250,13 +277,20 @@ def server(app, port=PORT):
         host="127.0.0.1",
         port=port,
         threads=4,
-        max_request_body_size=8192,
         max_request_header_size=32768,
         expose_tracebacks=False,
         clear_untrusted_proxy_headers=True,
         channel_timeout=30,
         ident="",
     )
+
+
+def read_command(stream):
+    data = json.loads(stream.read().decode("utf-8"), object_pairs_hook=unique)
+    if not isinstance(data, dict):
+        raise ValueError
+    json.dumps(data, ensure_ascii=False, allow_nan=False).encode()
+    return data
 
 
 def main():
@@ -290,6 +324,7 @@ def main():
         raise SystemExit("Use an absolute physical state directory")
     path = root / "owner.sqlite"
     if args.action == "serve":
+        configure_site(root)
         # This directory only exists in the separately built operator zipapp.
         assets = files(__package__).joinpath("public")
         server(application(path, assets)).run()
@@ -304,12 +339,7 @@ def main():
         "review-suspend",
         "review-revoke",
     ):
-        raw = sys.stdin.buffer.read(16385)
-        if len(raw) > 16384:
-            raise ValueError
-        data = json.loads(raw.decode(), object_pairs_hook=unique)
-        if not isinstance(data, dict):
-            raise ValueError
+        data = read_command(sys.stdin.buffer)
     if args.action == "init":
         initialize(path, Identity(**data))
         result = {"enabled": False}

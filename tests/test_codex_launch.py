@@ -5,13 +5,18 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import signal
 import sqlite3
+import subprocess
+import sys
 from threading import Event
+import time
+from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
 
-from swarmarium import codex_launch as launch, orchestration as auth
+from swarmarium import codex_launch as launch, orchestration as auth, orchestration_cli
 from swarmarium.codex_activation import HINT, Hold
 from swarmarium.codex_app_server import AppServer
 from swarmarium.enrollment_cli import make_private_directory, open_new_private_file, write_durable
@@ -19,6 +24,7 @@ from swarmarium.models import AuthenticationError
 from swarmarium.peer_secrets import unseal
 from swarmarium.store import SqliteStore
 from tests.conftest import FakeClock
+from tests.fixture_native import CODEX
 from tests.test_orchestration import _approve, _prepare
 
 THREAD = str(UUID(int=1))
@@ -193,7 +199,7 @@ class Transcript:
             assert not self.thread_created
             assert self.state()["state"] == "dispatching"
             assert not params["allowProviderModelFallback"]
-            assert params["ephemeral"] and params["environments"] == [] and params["dynamicTools"] == []
+            assert not {"ephemeral", "environments", "dynamicTools", "approvalPolicy", "sandbox"} & params.keys()
             assert "Private" not in json.dumps(params) and "input" not in params
             record = params["config"]["mcp_servers"]["swarmarium"]
             assert record["required"] and record["enabled"]
@@ -243,7 +249,7 @@ class Transcript:
             return {"structuredContent": result, "content": [{"type": "text", "text": json.dumps(result)}]}
         if method == "turn/start":
             assert not self.hint_entered and self.state()["state"] == "hinting"
-            assert params["threadId"] == THREAD and params["environments"] == []
+            assert params["threadId"] == THREAD and "environments" not in params
             assert params["input"] == [{"type": "text", "text": HINT, "text_elements": []}]
             self.hint_entered = True
             self.delivery_id = self.state()["delivery_id"]
@@ -869,3 +875,412 @@ def test_expired_admission_recovery_requires_matching_registration(approved, mon
     with pytest.raises(Hold, match="approval_registration_mismatch"):
         execute(approved, monkeypatch, "zero")
     assert auth.inspect_launch(store, launch_id) == previous and scratch.token.is_file()
+
+
+# The configured-thread launch. Real owner commands, a real child process and pipe, and a synthetic Codex.
+ROOT = Path(__file__).parents[1]
+posix = pytest.mark.skipif(os.name != "posix", reason="this launcher is POSIX only")
+
+
+@pytest.fixture
+def threaded(tmp_path, monkeypatch):
+    """One requested launch, not yet decided, and the registration of the owner's existing thread."""
+    home, cwd, cli, path = (tmp_path / name for name in ("codex-home", "project", "codex", "registration.json"))
+    home.mkdir()
+    cwd.mkdir()
+    cli.write_text(f"#!{sys.executable} -IB\n{CODEX}")
+    cli.chmod(0o700)
+    registration = {
+        "enabled": True, "allow_inference": True, "billing": "owner-attested-included-subscription",
+        "account": "test-account", "billing_account": "billing", "backend_origin": "https://chatgpt.com",
+        "plan": "plus", "profile": "execution", "model": "primary", "cli": str(cli), "home": str(home),
+        "cwd": str(cwd), "thread": THREAD, "requester": "creator", "expires_at_ms": launch.now_ms() + 600000,
+    }
+    private_file(path, json.dumps(registration).encode())
+    db = tmp_path / "authority.db"
+    with SqliteStore(db) as store:
+        store.initialize_project("owner", "project")
+        db.chmod(0o600)
+        token, policy, *_, reviewer = _prepare(store)
+        order = auth.scoped_call(store, token, "create_work_order", {
+            "title": "Count", "description": "one two three", "idempotency_key": "count"})
+        launch_id = auth.scoped_call(store, token, "request_worker", {
+            "work_order_id": order["work_order_id"], "expected_version": 1, "builder_id": "builder",
+            "model": "primary", "idempotency_key": "ask"})["launch_id"]
+        case = SimpleNamespace(store=store, id=launch_id, path=path, reviewer=reviewer, registration=registration)
+
+        def host(**changes):
+            state = dict(thread=THREAD, account="test-account", included=True, model="primary", cwd=str(cwd), mode="work")
+            (home / "fixture.json").write_text(json.dumps(state | changes))
+
+        def owner(action, *extra, **changes):
+            digest = [] if action == "cancel" else [auth.inspect_launch(store, launch_id)["digest"]]
+            if action == "approve":
+                pin = launch._registration_file(path)["generation"]
+                target = tmp_path / f"policy-{time.time_ns()}.json"
+                private_file(target, json.dumps(policy | {
+                    "daemon": "configured-thread", "workspace": str(cwd), "generation": pin} | changes).encode())
+                extra = ("--policy", str(target), "--registration", str(path), *extra)
+            return orchestration_cli.main(["--db", str(db), action, launch_id, *digest, *extra])
+
+        def command(mode):
+            return [sys.executable, "-B", "-m", "swarmarium.codex_launch", "--registration", str(path),
+                    "--db", str(db), "--launch-id", launch_id, mode]
+
+        def go(mode="--run"):
+            done = subprocess.run(command(mode), cwd=ROOT, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+            return json.loads(done.stdout) | {"exit": done.returncode}
+
+        def start():
+            return subprocess.Popen(command("--run"), cwd=ROOT, text=True, stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+        def calls(name=None):
+            log = home / "calls.log"
+            lines = log.read_text().splitlines() if log.exists() else []
+            return lines if name is None else lines.count(name)
+
+        def running():
+            for _ in range(400):
+                state = auth.inspect_launch(store, launch_id)
+                if state["turn_id"]:
+                    return state
+                time.sleep(0.05)
+            pytest.fail("the turn did not start")
+
+        def ledger():
+            with store._transaction() as conn:
+                return dict(
+                    submissions=conn.execute("SELECT artifact_sha256,test_evidence_json FROM submissions").fetchall(),
+                    usage=[row[0] for row in conn.execute("SELECT actual FROM budget_operations")],
+                    order=conn.execute("SELECT status FROM work_orders").fetchone()[0],
+                )
+
+        case.__dict__.update(
+            host=host, owner=owner, go=go, start=start, calls=calls, running=running, ledger=ledger,
+            turns=home / "turns.json", inspect=lambda: auth.inspect_launch(store, launch_id),
+            status=lambda: auth.scoped_call(store, token, "work_status", {"work_order_id": order["work_order_id"]}),
+        )
+        host()
+        yield case
+
+
+def returned_once(case, text):
+    """One turn, one submission with the exact bytes, one unit and one review request."""
+    ledger = case.ledger()
+    (digest, evidence), = ledger["submissions"]
+    evidence = json.loads(evidence)
+    assert evidence["text"] == text and digest == evidence["receipt"]["output_sha256"]
+    assert digest == launch.hashlib.sha256(text.encode()).hexdigest()
+    assert ledger["usage"] == [1] and case.calls("turn/start") == 1
+    message, = case.store.list_pending_inbox(case.reviewer)["messages"]
+    assert message["kind"] == "REVIEW_REQUEST"
+    return digest
+
+
+@posix
+def test_approved_launch_does_the_work_once(threaded, capsys):
+    case = threaded
+    assert launch.main(["--registration", str(case.path), "--preflight"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"run": "available"}
+    assert case.owner("approve") == 0 and case.inspect()["state"] == "approved"
+    assert case.calls("turn/start") == 0  # Approval checks the exact thread and sends nothing.
+    assert case.go() == {"state": "closed", "reason": "native_activity_closed", "exit": 0}
+    digest = returned_once(case, "3 words")
+    turn, = json.loads(case.turns.read_text())
+    state = case.inspect()
+    assert (state["thread_id"], state["turn_id"], state["actual"]) == (THREAD, turn["id"], 1)
+    assert json.loads(turn["items"][0]["content"][0]["text"])["description"] == "one two three"
+    assert case.go()["reason"] == "already_handled"
+    assert case.go("--cleanup") == {"state": "closed", "reason": "nothing_to_recover", "exit": 0}
+    returned_once(case, "3 words")
+    order = case.status()
+    assert order["review_state"] == "PENDING"
+    case.store.review_work_order(case.reviewer, order["work_order_id"], expected_version=order["version"],
+                                 submission_revision=1, artifact_sha256=digest, verdict="APPROVE")
+    assert case.status()["review_state"] == "APPROVED"
+
+
+@posix
+def test_declined_launch_never_opens_the_thread(threaded):
+    assert threaded.owner("decline") == 0
+    assert threaded.go() == {"state": "declined", "reason": "already_handled", "exit": 1}
+    assert not threaded.calls() and threaded.ledger() == {"submissions": [], "usage": [], "order": "OPEN"}
+
+
+@posix
+@pytest.mark.parametrize("host,registration,policy,extra,reason", [
+    ({"account": "someone-else"}, {}, {}, (), "native_account_mismatch"),
+    ({"model": "other"}, {}, {}, (), "model_not_approved"),
+    ({"thread": TURN}, {}, {}, (), "native_refused"),
+    ({"cwd": "/"}, {}, {}, (), "owner_mismatch"),
+    ({"included": False}, {}, {}, (), "included_usage_unproven"),
+    ({}, {"allow_inference": False}, {}, (), "inference_not_allowed_by_owner"),
+    ({}, {"requester": "another-owner"}, {}, (), "project_environment_required"),
+    ({}, {"cli": "/missing/codex"}, {}, (), "local_path_mismatch"),
+    ({}, {}, {"generation": "older"}, (), "approval_registration_mismatch"),
+    ({}, {}, {"daemon": "dedicated-stdio"}, (), "native_builtin_tool_isolation_unproven"),
+    ({}, {}, {}, ("--zero-turn",), "--zero-turn applies only"),
+])
+def test_unrunnable_thread_is_refused_before_approval(threaded, capsys, host, registration, policy, extra, reason):
+    case = threaded
+    case.path.write_text(json.dumps(case.registration | registration))
+    case.host(**host)
+    before = case.inspect()
+    assert case.owner("approve", *extra, **policy) == 1
+    err = capsys.readouterr().err
+    assert "nothing was recorded" in err and reason in err
+    assert case.inspect() == before and case.calls("turn/start") == 0
+
+
+@posix
+def test_windows_is_refused_before_connecting(threaded, monkeypatch):
+    monkeypatch.setattr(launch.os, "name", "nt")
+    with pytest.raises(Hold, match="isolated_stdio_unsupported"), launch._thread(threaded.registration):
+        pytest.fail("connected")
+
+
+@posix
+def test_busy_thread_keeps_the_approval_and_runs_later(threaded):
+    case = threaded
+    case.host(mode="busy")
+    assert case.owner("approve") == 0
+    assert case.go() == {"state": "blocked", "reason": "busy_or_locked", "exit": 1}
+    assert case.inspect()["state"] == "approved" and case.ledger()["usage"] == []
+    case.host()
+    assert case.go()["state"] == "closed"
+    returned_once(case, "3 words")
+
+
+@posix
+def test_approval_for_another_route_never_reaches_this_thread(threaded):
+    case = threaded
+    # The same request, approved elsewhere. This registration must not pick it up.
+    assert case.owner("approve", "--zero-turn", daemon="dedicated-stdio") == 0
+    assert case.go() == {"state": "blocked", "reason": "approval_registration_mismatch", "exit": 1}
+    assert not case.calls() and case.inspect()["state"] == "approved"
+
+
+@posix
+@pytest.mark.parametrize("answer,decision", [("no", "decline"), ("yes", "accept")])
+def test_owner_answers_a_command_approval_once(threaded, answer, decision):
+    case = threaded
+    case.host(mode="ask")
+    assert case.owner("approve") == 0
+    with case.start() as runner:
+        assert "make report" in runner.stderr.readline()
+        assert 'yes 1001' in runner.stderr.readline()
+        assert case.calls("turn/start") == 1 and not any(line.startswith("answer") for line in case.calls())
+        runner.stdin.write(answer + " 1001\n")
+        runner.stdin.flush()
+        assert json.loads(runner.stdout.readline())["state"] == "closed"
+    assert [line for line in case.calls() if line.startswith("answer")] == ["answer " + json.dumps({"decision": decision})]
+    returned_once(case, "owner said " + decision)
+
+
+@posix
+def test_cancel_interrupts_the_exact_turn_and_settles(threaded):
+    case = threaded
+    case.host(mode="hold")
+    assert case.owner("approve") == 0
+    with case.start() as runner:
+        turn = case.running()["turn_id"]
+        assert case.go() == {"state": "blocked", "reason": "launcher_busy", "exit": 1}
+        assert case.go("--cleanup") == {"state": "blocked", "reason": "launcher_busy", "exit": 1}
+        assert case.owner("cancel") == 0
+        assert json.loads(runner.stdout.readline()) == {"state": "cancelled", "reason": "TURN_UNSUCCESSFUL"}
+    assert case.calls("turn/interrupt") == case.calls("turn/start") == 1
+    assert json.loads(case.turns.read_text())[0]["id"] == turn
+    assert case.ledger() == {"submissions": [], "usage": [1], "order": "OPEN"}
+    assert case.go()["reason"] == "already_handled" and case.calls("turn/start") == 1
+
+
+@posix
+def test_stopping_the_runner_settles_without_a_second_send(threaded):
+    case = threaded
+    case.host(mode="hold")
+    assert case.owner("approve") == 0
+    with case.start() as runner:
+        case.running()
+        runner.send_signal(signal.SIGINT)
+        assert json.loads(runner.stdout.readline()) == {"state": "cancelled", "reason": "TURN_UNSUCCESSFUL"}
+    assert case.calls("turn/start") == 1 and case.ledger()["usage"] == [1]
+
+
+@posix
+def test_long_turn_keeps_its_live_session_but_not_a_withdrawn_one(threaded):
+    case = threaded
+    case.host(mode="hold")
+    assert case.owner("approve") == 0
+
+    def session(sql, *args):
+        with case.store._transaction(write=True) as conn:
+            return conn.execute(sql, args).fetchall()
+
+    with case.start() as runner:
+        case.running()
+        session("UPDATE worker_sessions SET expires_at_ms=?", launch.now_ms() + 3000)
+        time.sleep(4)
+        assert case.inspect()["state"] == "running" and not case.calls("turn/interrupt")
+        (until,), = session("SELECT expires_at_ms FROM worker_sessions")
+        assert until > launch.now_ms() + 120000
+        session("DELETE FROM worker_sessions")
+        assert json.loads(runner.stdout.readline()) == {"state": "cancelled", "reason": "TURN_UNSUCCESSFUL"}
+    assert case.calls("turn/interrupt") == case.calls("turn/start") == 1
+
+
+@posix
+def test_time_limit_interrupts_and_settles(threaded):
+    case = threaded
+    case.host(mode="hold")
+    assert case.owner("approve", max_seconds=2) == 0
+    assert case.go() == {"state": "cancelled", "reason": "TURN_UNSUCCESSFUL", "exit": 1}
+    assert case.calls("turn/interrupt") == case.calls("turn/start") == 1
+    assert case.ledger() == {"submissions": [], "usage": [1], "order": "OPEN"}
+
+
+@posix
+@pytest.mark.parametrize("finished,cancelled", [(True, False), (True, True), (False, False)])
+def test_killed_runner_recovers_by_readback_only(threaded, finished, cancelled):
+    case = threaded
+    case.host(mode="hold")
+    assert case.owner("approve") == 0
+    with case.start() as runner:
+        case.running()
+        runner.kill()
+    assert case.go() == {"state": "running", "reason": "already_handled", "exit": 1}
+    if finished:  # The answer was complete, but nobody was left to return it.
+        turns = json.loads(case.turns.read_text())
+        turns[0]["status"] = "completed"
+        turns[0]["items"].append(dict(id="final", type="agentMessage", phase="final_answer", text="saved answer"))
+        case.turns.write_text(json.dumps(turns))
+    if cancelled:
+        assert case.owner("cancel") == 0
+    result = case.go("--cleanup")
+    if finished and not cancelled:
+        assert result == {"state": "closed", "reason": "native_activity_closed", "exit": 0}
+        returned_once(case, "saved answer")
+    else:
+        assert result == {"state": "cancelled", "exit": 1,
+                          "reason": "UNAUTHORIZED" if cancelled else "TURN_UNSUCCESSFUL"}
+        assert case.ledger() == {"submissions": [], "usage": [1], "order": "OPEN"}
+    assert case.go("--cleanup")["reason"] == "nothing_to_recover"
+    assert case.calls("turn/start") == 1
+
+
+@posix
+def test_lost_start_reply_returns_the_one_answer(threaded):
+    threaded.host(mode="lost")
+    assert threaded.owner("approve") == 0
+    assert threaded.go() == {"state": "closed", "reason": "native_activity_closed", "exit": 0}
+    returned_once(threaded, "3 words")
+
+
+@posix
+def test_refused_send_settles_at_zero(threaded):
+    threaded.host(mode="refuse")
+    assert threaded.owner("approve") == 0
+    assert threaded.go() == {"state": "cancelled", "reason": "native_refused", "exit": 1}
+    assert threaded.calls("turn/start") == 1
+    assert threaded.ledger() == {"submissions": [], "usage": [0], "order": "OPEN"}
+
+
+@posix
+def test_finished_answer_waits_for_the_builder_session(threaded, monkeypatch):
+    case = threaded
+    assert case.owner("approve") == 0
+    operate = launch._operate
+
+    def lapse(store, row, operation, **data):
+        if operation == "submit_work_order":
+            with store._transaction(write=True) as conn:
+                conn.execute("UPDATE worker_sessions SET expires_at_ms=1")
+        return operate(store, row, operation, **data)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(launch, "_operate", lapse)
+        result = launch.run(case.store, case.path, case.id, zero_turn=False, available_ram=lambda: 4096)
+    assert result == {"state": "running", "reason": "SESSION_UNAVAILABLE"}
+    with case.store._transaction(write=True) as conn:
+        conn.execute("UPDATE worker_sessions SET expires_at_ms=?", (launch.now_ms() + 60000,))
+    assert case.go("--cleanup")["state"] == "closed"
+    returned_once(case, "3 words")
+
+
+@posix
+def test_unconfirmed_send_is_never_repeated_or_released(threaded):
+    case = threaded
+    case.host(mode="silent")
+    assert case.owner("approve") == 0
+    for mode in ("--run", "--cleanup"):
+        result = case.go(mode)
+        assert result["reason"] == "UNCONFIRMED_DELIVERY" and result["exit"] == 1
+    assert case.go()["reason"] == "already_handled"
+    assert case.inspect()["state"] == "hinting" and case.calls("turn/start") == 1
+    assert case.ledger() == {"submissions": [], "usage": [None], "order": "CLAIMED"}
+
+
+@posix
+@pytest.mark.parametrize("edge,final", [
+    ("admit", ("cancelled", "not_sent", 0)), ("ready", ("cancelled", "not_sent", 0)),
+    ("begin_hint", ("cancelled", "not_sent", 0)), ("close_launch", ("closed", "native_activity_closed", 1)),
+])
+def test_crash_at_each_boundary_recovers_without_a_second_send(threaded, monkeypatch, edge, final):
+    case = threaded
+    assert case.owner("approve") == 0
+    original = getattr(auth, edge)
+
+    def crash(*args, **kwargs):
+        if edge == "admit":
+            original(*args, **kwargs)
+        raise SimulatedCrash
+
+    with monkeypatch.context() as patch:
+        patch.setattr(auth, edge, crash)
+        with pytest.raises(SimulatedCrash):
+            launch.run(case.store, case.path, case.id, zero_turn=False, available_ram=lambda: 4096)
+    assert case.go()["reason"] == "already_handled"
+    state, reason, used = final
+    assert case.go("--cleanup") == {"state": state, "reason": reason, "exit": 0}
+    assert case.calls("turn/start") == used and case.ledger()["usage"] == [used]
+    if used:
+        returned_once(case, "3 words")
+    else:
+        assert case.ledger()["order"] == "OPEN"
+
+
+def test_available_memory_counts_reclaimable_pages(monkeypatch):
+    report = ("Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: 64.\nPages active: 9.\n"
+              "Pages inactive: 64000.\nPages speculative: 0.\n")
+    monkeypatch.setattr(launch.sys, "platform", "darwin")
+    monkeypatch.setattr(launch.subprocess, "run", lambda *a, **k: SimpleNamespace(stdout=report))
+    assert launch._ram_mib() == 1001
+
+
+@posix
+@pytest.mark.parametrize("prior", [b"yes 1002\n", b"no 1001\nyes 1002\n"])
+def test_owner_cannot_answer_an_unseen_prompt(monkeypatch, prior):
+    reader, writer = os.pipe()
+    question = dict(method="item/commandExecution/requestApproval", params={})
+    ask = launch._ask_owner()
+    with os.fdopen(reader, "rb") as source, os.fdopen(writer, "wb", buffering=0) as target:
+        monkeypatch.setattr(sys, "stdin", source)
+        assert ask(1001, question) is None
+        target.write(prior)
+        assert ask(1002, question) is None
+        assert ask(1002, question) is None
+        target.write(b"no 1002\n")
+        assert ask(1002, question) == {"decision": "decline"}
+
+
+@posix
+def test_owner_answers_two_visible_questions_in_one_write(monkeypatch):
+    reader, writer = os.pipe()
+    question = dict(method="item/fileChange/requestApproval", params={})
+    ask = launch._ask_owner()
+    with os.fdopen(reader, "rb") as source, os.fdopen(writer, "wb", buffering=0) as target:
+        monkeypatch.setattr(sys, "stdin", source)
+        assert ask(1, question) is None and ask(2, question) is None
+        target.write(b"no 1\nyes 2\n")
+        assert ask(1, question) == {"decision": "decline"}
+        assert ask(2, question) == {"decision": "accept"}

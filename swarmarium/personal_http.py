@@ -37,7 +37,7 @@ def application(service: Personal, origin: str, assets: Path):
         raise ValueError("a private HTTPS loopback origin is required")
     files = {name: (assets / name).read_bytes() for name in FILES}
     app = Flask(__name__, static_folder=None)
-    app.config.update(MAX_CONTENT_LENGTH=8192, TRUSTED_HOSTS=[address.hostname])
+    app.config.update(TRUSTED_HOSTS=[address.hostname])
     app.url_map.merge_slashes = False
 
     @app.before_request
@@ -64,7 +64,9 @@ def application(service: Personal, origin: str, assets: Path):
 
     @app.errorhandler(HTTPException)
     def http_error(exc):
-        if exc.code in (400, 413):
+        if exc.code == 413:
+            return jsonify(state="too-large"), 413
+        if exc.code == 400:
             return jsonify(state="invalid"), 400
         return jsonify(state="unavailable"), 404
 

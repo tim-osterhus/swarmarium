@@ -1019,9 +1019,11 @@ class AuthorityStore:
                 if isinstance(conn, sqlite3.Connection) and conn.execute(
                     "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='launches'"
                 ).fetchone():
+                    # Match claim_work_order: supervised rows never enter the ordinary pull queue,
+                    # even while awaiting approval or blocked before reservation.
                     claimable += (
-                        " AND NOT EXISTS (SELECT 1 FROM launches WHERE unresolved=1 "
-                        "AND attempt_id IS NOT NULL AND launches.work_order_id=work_orders.work_order_id)"
+                        " AND NOT EXISTS (SELECT 1 FROM launches WHERE launches.work_order_id=work_orders.work_order_id "
+                        "AND ((unresolved=1 AND attempt_id IS NOT NULL) OR json_type(record,'$.supervised') IS NOT NULL))"
                     )
                 where_clauses.append(claimable if available else f"NOT ({claimable})")
                 params.append(now_ms)
@@ -1345,9 +1347,9 @@ class AuthorityStore:
                 self._require_permission(actor, "work:create")
 
                 idem_key = validate_idempotency_key(idempotency_key)
-                valid_title = validate_non_empty_str(title, "title", max_length=500)
+                valid_title = validate_non_empty_str(title, "title")
                 valid_desc = validate_optional_str(
-                    description, "description", max_length=10_000
+                    description, "description"
                 )
                 valid_payload = validate_payload_dict(
                     payload, "payload", allow_none=True, allow_empty=True
@@ -1524,6 +1526,10 @@ class AuthorityStore:
                     if cached is not None:
                         return cached
 
+                if isinstance(conn, sqlite3.Connection):
+                    from .supervised import manages
+                    if manages(conn, wo):
+                        raise ConflictError("SUPERVISED_ONLY", "Dispatcher approval required")
                 self._require_pull_available(conn, wo_id, actor.actor_id)
                 body, now_ms = self._claim_in_txn(
                     conn, actor, wo, exp_ver, lease_sec,
@@ -2063,7 +2069,7 @@ class AuthorityStore:
                 )
                 art_sha = validate_sha256(artifact_sha256, "artifact_sha256")
                 valid_verdict = validate_verdict(verdict)
-                valid_notes = validate_optional_str(notes, "notes", max_length=10_000)
+                valid_notes = validate_optional_str(notes, "notes")
 
                 req_hash = hash_request(
                     {
@@ -2118,6 +2124,10 @@ class AuthorityStore:
                         f"Latest submission revision {wo.latest_submission_rev} not found for '{wo_id}'",
                     )
                 latest_sub = self._row_to_submission(sub_row)
+                if isinstance(conn, sqlite3.Connection):
+                    from .supervised import check_review, manages
+                    if manages(conn, wo):
+                        check_review(self, conn, wo, actor, latest_sub)
 
                 if latest_sub.submitter_actor_id == actor.actor_id:
                     raise AuthorizationError(
@@ -2215,6 +2225,9 @@ class AuthorityStore:
                         f"AND kind = 'REVIEW_REQUEST' AND {ph}=1",
                         (audit_seq, actor.actor_id, valid_verdict, wo_id, sub_rev, int(terminal)),
                     )
+                if new_status == WorkOrderStatus.CHANGES_REQUESTED.value and isinstance(conn, sqlite3.Connection):
+                    from .standing import changes_requested
+                    changes_requested(self, conn, wo_id)
 
                 updated_wo = WorkOrder(
                     work_order_id=wo.work_order_id,
@@ -2369,6 +2382,19 @@ class SqliteStore(AuthorityStore):
         if project is None:
             raise NotFoundError("PROJECT_NOT_INITIALIZED", "No owner-managed project is initialized")
         return project
+
+    @staticmethod
+    def _participant_binding(conn, agent_id):
+        if conn.execute("SELECT 1 FROM sqlite_schema WHERE name='participant_bindings'").fetchone():
+            return conn.execute("SELECT workspace, verifier FROM participant_bindings WHERE agent_id=?",
+                                (agent_id,)).fetchone()
+        return None
+
+    def _authenticate_in_txn(self, conn, token, *, now_ms=None):
+        actor = super()._authenticate_in_txn(conn, token, now_ms=now_ms)
+        if self._participant_binding(conn, actor.actor_id):
+            raise AuthenticationError("UNAUTHORIZED", "Scoped participant required")
+        return actor
 
     def _worker_is_current(
         self, conn: sqlite3.Connection, actor_id: str, *, now_ms: int | None = None
@@ -2656,7 +2682,8 @@ class SqliteStore(AuthorityStore):
                                     "fingerprint": grant["fingerprint"], "agent_ttl": grant["agent_ttl"]})
                 return pending
 
-    def decide_device(self, device_id: str, fingerprint: str, *, approve: bool) -> dict[str, Any]:
+    def decide_device(self, device_id: str, fingerprint: str, *, approve: bool,
+                      peer_binding: dict | None = None) -> dict[str, Any]:
         """Owner-local only. An exact, still pending request must win the write transaction."""
         device_id = self._validate_enrollment_id(device_id, "device_id")
         fingerprint = validate_sha256(fingerprint, "fingerprint")
@@ -2679,6 +2706,10 @@ class SqliteStore(AuthorityStore):
                                    fingerprint=fingerprint, agent_ttl=grant["agent_ttl"])
             if not approve:
                 return {"device_id": device_id, "status": action}
+            if peer_binding is not None:
+                from .peer import restrict_device
+
+                restrict_device(conn, grant, peer_binding)
             worker_hash, device_hash = grant["worker_hash"], grant["device_hash"]
             expires_at_ms = now_ms + grant["agent_ttl"] * 1000
             conn.execute(
@@ -2716,7 +2747,8 @@ class SqliteStore(AuthorityStore):
                 (device_hash,),
             )
             grant = _fetchone_dict(cur)
-        if grant is None or not verify_token(device_key, grant["device_hash"]):
+        if (grant is None or not verify_token(device_key, grant["device_hash"])
+                or self._participant_binding(conn, grant["agent_id"])):
             raise AuthenticationError("UNAUTHORIZED", "Invalid enrollment credential")
         return grant
 
@@ -2733,21 +2765,26 @@ class SqliteStore(AuthorityStore):
             lifetime = grant["agent_ttl"] if agent_ttl is None else enrollment.worker_seconds(agent_ttl)
             if lifetime > grant["agent_ttl"]:
                 raise AuthorizationError("TTL_NOT_GRANTED", "Requested duration exceeds the owner grant")
-            self._enrollment_tables(conn)
             self._reserve_enrollment_hashes(conn, worker_hash)
-            expires_at_ms = now_ms + lifetime * 1000
-            self._enrollment_event(conn, now_ms, "renewed", device_id=grant["device_id"],
-                                   agent_id=grant["agent_id"], agent_ttl=lifetime, expires_at_ms=expires_at_ms)
+            expires_at_ms = self._renew_term(conn, grant["device_id"], grant["agent_id"], now_ms, lifetime)
             conn.execute(
                 "UPDATE actors SET token_hash = ?, updated_at_ms = ? WHERE actor_id = ?",
                 (worker_hash, now_ms, grant["agent_id"]),
             )
-            conn.execute(
-                "UPDATE enrolled_devices SET agent_expires_at_ms = ?, renewed_at_ms = ? WHERE agent_id = ?",
-                (expires_at_ms, now_ms, grant["agent_id"]),
-            )
             self._invalidate_session(conn, grant["agent_id"])
         return self._enrollment_metadata(project, grant, expires_at_ms)
+
+    def _renew_term(self, conn: sqlite3.Connection, device_id: str, agent_id: str, now_ms: int, lifetime: int) -> int:
+        """The caller has already verified who asks, and that nothing here was revoked."""
+        self._enrollment_tables(conn)
+        expires_at_ms = now_ms + lifetime * 1000
+        self._enrollment_event(conn, now_ms, "renewed", device_id=device_id,
+                               agent_id=agent_id, agent_ttl=lifetime, expires_at_ms=expires_at_ms)
+        conn.execute(
+            "UPDATE enrolled_devices SET agent_expires_at_ms = ?, renewed_at_ms = ? WHERE agent_id = ?",
+            (expires_at_ms, now_ms, agent_id),
+        )
+        return expires_at_ms
 
     def revoke_access(
         self, *, device_id: str | None = None, agent_id: str | None = None
@@ -2777,6 +2814,8 @@ class SqliteStore(AuthorityStore):
                     (now_ms, revoked_agent[0]),
                 )
                 self._invalidate_session(conn, revoked_agent[0])
+                from .supervised import stop_affected
+                stop_affected(self, conn, "REVOKED", actor_id=revoked_agent[0])
             devices = 0
             if device_id is not None:
                 devices = conn.execute(
@@ -2829,32 +2868,37 @@ class SqliteStore(AuthorityStore):
             profile_json = canonical_json(capabilities)
             if token in session_id or token in profile_json:
                 raise ValidationError("INVALID_PROFILE", "Do not publish the worker credential")
-            member_id, device_id, worker_expires_at_ms = conn.execute(
-                "SELECT member_id, device_id, agent_expires_at_ms FROM enrolled_devices WHERE agent_id = ?",
-                (actor.actor_id,),
-            ).fetchone()
-            expires_at_ms = min(now_ms + _SESSION_TTL_MS, worker_expires_at_ms)
-            # The first publish also upgrades existing managed databases.
-            conn.execute(
-                """CREATE TABLE IF NOT EXISTS worker_sessions (
-                       agent_id TEXT PRIMARY KEY REFERENCES enrolled_devices(agent_id),
-                       session_id TEXT NOT NULL,
-                       capabilities_json TEXT NOT NULL,
-                       updated_at_ms INTEGER NOT NULL,
-                       expires_at_ms INTEGER NOT NULL
-                   )"""
-            )
-            conn.execute(
-                """INSERT INTO worker_sessions
-                   (agent_id, session_id, capabilities_json, updated_at_ms, expires_at_ms)
-                   VALUES (?, ?, ?, ?, ?)
-                   ON CONFLICT (agent_id) DO UPDATE SET
-                       session_id = excluded.session_id,
-                       capabilities_json = excluded.capabilities_json,
-                       updated_at_ms = excluded.updated_at_ms,
-                       expires_at_ms = excluded.expires_at_ms""",
-                (actor.actor_id, session_id, profile_json, now_ms, expires_at_ms),
-            )
+            return self._publish_session(conn, project, actor, session_id, capabilities, now_ms)
+
+    def _publish_session(self, conn, project, actor, session_id, capabilities, now_ms):
+        """The actor and profile have already been verified inside this transaction."""
+        profile_json = canonical_json(capabilities)
+        member_id, device_id, worker_expires_at_ms = conn.execute(
+            "SELECT member_id, device_id, agent_expires_at_ms FROM enrolled_devices WHERE agent_id = ?",
+            (actor.actor_id,),
+        ).fetchone()
+        expires_at_ms = min(now_ms + _SESSION_TTL_MS, worker_expires_at_ms)
+        # The first publish also upgrades existing managed databases.
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS worker_sessions (
+                   agent_id TEXT PRIMARY KEY REFERENCES enrolled_devices(agent_id),
+                   session_id TEXT NOT NULL,
+                   capabilities_json TEXT NOT NULL,
+                   updated_at_ms INTEGER NOT NULL,
+                   expires_at_ms INTEGER NOT NULL
+               )"""
+        )
+        conn.execute(
+            """INSERT INTO worker_sessions
+               (agent_id, session_id, capabilities_json, updated_at_ms, expires_at_ms)
+               VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT (agent_id) DO UPDATE SET
+                   session_id = excluded.session_id,
+                   capabilities_json = excluded.capabilities_json,
+                   updated_at_ms = excluded.updated_at_ms,
+                   expires_at_ms = excluded.expires_at_ms""",
+            (actor.actor_id, session_id, profile_json, now_ms, expires_at_ms),
+        )
         return {"session": {
             "installation_id": project["installation_id"],
             "project_id": project["project_id"],
@@ -2905,7 +2949,10 @@ class SqliteStore(AuthorityStore):
                    WHERE agent_id = ? AND session_id = ? AND expires_at_ms > ?""",
                 (actor.actor_id, session_id, now_ms),
             ).rowcount
-        return {"withdrawn": bool(withdrawn)}
+            if withdrawn:
+                from .supervised import stop_affected
+                stop_affected(self, conn, "PAUSED", actor_id=actor.actor_id)
+            return {"withdrawn": bool(withdrawn)}
 
     @contextmanager
     def _transaction(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:

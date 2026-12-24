@@ -1060,11 +1060,11 @@ class SpacetimeStore(AuthorityStore):
         try:
             idem_key = validate_idempotency_key(idempotency_key)
             valid_title = _ensure_utf8_str(
-                validate_non_empty_str(title, "title", max_length=500),
+                validate_non_empty_str(title, "title"),
                 "title",
             )
             valid_desc = _ensure_utf8_str(
-                validate_optional_str(description, "description", max_length=10_000),
+                validate_optional_str(description, "description"),
                 "description",
             )
             valid_payload = validate_payload_dict(
@@ -1305,7 +1305,7 @@ class SpacetimeStore(AuthorityStore):
             art_sha = validate_sha256(artifact_sha256, "artifact_sha256")
             valid_verdict = validate_verdict(verdict)
             valid_notes = _ensure_utf8_str(
-                validate_optional_str(notes, "notes", max_length=10_000),
+                validate_optional_str(notes, "notes"),
                 "notes",
             )
         except (BadRequestError, ValidationError):

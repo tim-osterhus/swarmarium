@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from copy import deepcopy
 from dataclasses import dataclass
 import hashlib
 import json
@@ -18,6 +19,12 @@ HINT = "Use Swarmarium pickup and check eligible assignments. Recheck authorizat
 
 class Hold(Exception):
     """A fixed diagnostic safe to display locally."""
+
+
+class Busy(Hold):
+    """The thread is in ordinary use. Nothing was sent. Try again later."""
+
+    code = "WRITER_BUSY"
 
 
 @dataclass(frozen=True)
@@ -55,18 +62,128 @@ def check_owner(account, thread, t):
         raise Hold("owner_mismatch")
 
 
-class Codex:
-    def __init__(self, target, ws):
+class Interactions:
+    """Questions and approvals that Codex addresses to the thread's owner.
+
+    A request stays pending until its owner answers or Codex withdraws it. Nothing here
+    chooses an answer. The transport supplies _send(frame).
+    """
+
+    on_interaction = None
+
+    def _track_interactions(self):
+        self.interactions = {}
+        self._answered = {}
+        self._asked = set()
+        self._asked_at = 0
+
+    def _request(self, msg):
+        key, method, params = msg["id"], msg.get("method"), msg.get("params")
+        params = {} if params is None else params
+        if type(key) not in (int, str) or not isinstance(method, str) or not isinstance(params, dict):
+            raise Hold("native_invalid_frame")
+        known = self.interactions.get(key) or self._answered.get(key)
+        if known is not None:
+            # A replay of the same request is not a second question.
+            if (known["method"], known["params"]) != (method, params):
+                raise Hold("native_invalid_frame")
+            return
+        self.interactions[key] = dict(method=method, params=params, at_ms=time.time_ns() // 1_000_000)
+
+    def _clear(self, key):
+        if type(key) not in (int, str):
+            return
+        self.interactions.pop(key, None)
+        self._asked.discard(key)
+
+    def _clear_turn(self, thread, turn):
+        for key, record in list(self.interactions.items()):
+            p = record["params"]
+            if p.get("threadId") == thread and p.get("turnId") in (None, turn):
+                self._clear(key)
+
+    def answer(self, request_id, result):
+        """Send one owner decision once. An uncertain write is never repeated."""
+        if type(request_id) not in (int, str) or request_id not in self.interactions:
+            raise Hold("request_not_pending")
+        if not isinstance(result, dict):
+            raise Hold("invalid_answer")
+        self._answered[request_id] = self.interactions[request_id]
+        self._clear(request_id)
+        self._send(dict(id=request_id, result=result))
+
+    def _ask(self, *, quiet=False):
+        if self.on_interaction is None or not self.interactions:
+            return
+        due = quiet or time.monotonic() - self._asked_at >= 1
+        if due:
+            self._asked_at = time.monotonic()
+        for key, record in list(self.interactions.items()):
+            if key not in self.interactions or (key in self._asked and not due):
+                continue
+            self._asked.add(key)
+            try:
+                result = self.on_interaction(key, deepcopy(record))
+            except Hold:
+                raise
+            except Exception as exc:
+                raise Hold("owner_prompt_failed") from exc
+            if result is not None:
+                self.answer(key, result)
+
+
+class Codex(Interactions):
+    def __init__(self, target, ws, *, persistent=False):
         self.t, self.ws = target, ws
         self.seq = 0
+        self.persistent = persistent
+        self.listener = None
         self.deadline = time.monotonic() + 8
+        self._track_interactions()
+
+    def _send(self, frame):
+        self.ws.send(json.dumps(frame))
+
+    def watch_notifications(self, listener):
+        if self.listener is not None or not self.persistent:
+            raise Hold("writer_conflict")
+        self.listener = listener
+
+    def _notify(self,msg):
+        if "method" not in msg:
+            return
+        params = msg.get("params") or {}
+        if "id" in msg:
+            # A shared daemon also serves the owner's other threads.
+            if self.persistent and params.get("threadId") == self.t["thread"]:
+                self._request(msg)
+            return
+        if msg["method"] == "serverRequest/resolved":
+            self._clear(params.get("requestId"))
+        if self.listener:
+            self.listener(msg["method"], params)
+        if msg["method"] == "turn/completed":
+            self._clear_turn(params.get("threadId"), (params.get("turn") or {}).get("id"))
+
+    def pump_notification(self, deadline):
+        # Return periodically even on a quiet turn to recheck the assignment.
+        try:
+            msg=json.loads(self.ws.recv(timeout=min(1.0,max(0,deadline-time.monotonic()))))
+        except TimeoutError:
+            self._ask(quiet=True)
+            return
+        self._notify(msg)
+        self._ask()
 
     def rpc(self, method, **params):
+        if self.persistent:
+            self.deadline=time.monotonic()+self.t.get("rpc_timeout",30)
         self.seq += 1
         self.ws.send(json.dumps(dict(method=method, id=self.seq, params=params)))
         while time.monotonic() < self.deadline:
             msg = json.loads(self.ws.recv(timeout=max(0, self.deadline - time.monotonic())))
             if msg.get("id") != self.seq or "method" in msg:
+                self._notify(msg)
                 continue
             if "error" in msg:
                 code = msg["error"].get("code")
@@ -179,13 +296,15 @@ class Codex:
 
 
 @contextmanager
-def connect(target):
+def connect(target, *, persistent=False):
     from websockets.exceptions import WebSocketException
     from websockets.sync.client import connect as open_socket
 
     try:
-        with open_socket(target["daemon"], open_timeout=3, close_timeout=1, max_size=2**20) as ws:
-            client = Codex(target, ws)
+        if not re.fullmatch(r"ws://127\.0\.0\.1:[1-9][0-9]{0,4}",target["daemon"]) or int(target["daemon"].split(":")[-1])>65535:
+            raise Hold("wrong_daemon")
+        with open_socket(target["daemon"], open_timeout=3, close_timeout=1, max_size=target.get("frame_bytes")) as ws:
+            client = Codex(target, ws, persistent=persistent)
             result = client.rpc("initialize", clientInfo=dict(name="swarmarium", version="1"),
                                 capabilities={"experimentalApi": True})
             ws.send(json.dumps(dict(method="initialized", params={})))

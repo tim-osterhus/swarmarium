@@ -38,17 +38,18 @@ def registration(root, *, passive=False):
     if not passive and harness != "codex":
         raise Hold("unsupported_harness")
     orders = cfg.get("steer_orders", [])
-    required = _SCOPE | {"target", "gateway", "events", "max_hints", "expires_at_ms", "enabled", "token_file"}
+    required = _SCOPE | {"target", "gateway", "events", "expires_at_ms", "enabled", "token_file"}
     target_keys = _TARGET if harness == "codex" else {"model"}
-    if (not isinstance(orders, list) or len(orders) > 100
+    if (not isinstance(orders, list)
             or any(not isinstance(o, str) or not o or len(o) > 128 for o in orders)
             or type(cfg.get("mcp_hints", False)) is not bool
-            or set(cfg) - {"steer_orders", "mcp_hints", "harness"} != required
+            or set(cfg) - {"steer_orders", "mcp_hints", "harness", "max_hints"} != required
             or not isinstance(harness, str) or not harness or (orders and harness != "codex")
             or not isinstance(cfg["target"], dict) or set(cfg["target"]) != target_keys
             or not all(isinstance(v, str) and v.strip() for v in
                        [*(cfg[k] for k in _SCOPE), *cfg["target"].values(), cfg["gateway"], cfg["token_file"]])
-            or type(cfg["max_hints"]) is not int or not 1 <= cfg["max_hints"] <= 100
+            # Optional lifetime cap chosen by the owner. Absent means no cap.
+            or ("max_hints" in cfg and (type(cfg["max_hints"]) is not int or cfg["max_hints"] < 1))
             or type(cfg["expires_at_ms"]) is not int or not isinstance(cfg["events"], list)
             or not set(cfg["events"]) or set(cfg["events"]) - {"review", "completion", "work"}
             or not Path(cfg["token_file"]).is_absolute()):
@@ -82,12 +83,21 @@ def scoped(cfg, view):
             and e["priority"] in PRIORITIES and e.get("model") in (None, cfg["target"]["model"])]
 
 
+def scope_binding(cfg):
+    return "scope:" + hashlib.sha256(json.dumps({k: cfg[k] for k in _SCOPE}, sort_keys=True).encode()).hexdigest()
+
+
+# Attempts from other projects or identities never mix. Older rows hold a digest of the
+# whole registration and count as this scope, so none of their sends can repeat.
+_IN_SCOPE = "(a.binding=? OR a.binding NOT LIKE 'scope:%') AND json_extract(a.details, '$.delivery') IS NOT 'cancelled'"
+
+
 def refresh(db, cfg, mcp_client=None):
-    stored = db.execute("""
+    stored = db.execute(f"""
         SELECT s.key, s.details, json_extract(a.details, '$.path')
         FROM signals s JOIN attempts a ON a.id=s.attempt
-        WHERE json_extract(a.details, '$.delivery') IS NOT 'cancelled'
-    """).fetchall()
+        WHERE {_IN_SCOPE}
+    """, (scope_binding(cfg),)).fetchall()
     watched = {json.loads(raw)["order"] for _, raw, _ in stored}
     view = read_view(cfg, watched, mcp_client)
     current = {event["key"]: event for event in view["events"]}
@@ -117,8 +127,6 @@ def refresh(db, cfg, mcp_client=None):
         elif (mcp_client is None and level == previous and not sent and event in unread
               and event["priority"] in ("high", "critical") and event["order"] in cfg.get("steer_orders", [])):
             pending.append(dict(event, active_only=True))
-    if len(watched | {e["order"] for e in pending}) > 100:
-        raise Hold("watch_limit")
     return pending, unread
 
 
@@ -156,8 +164,25 @@ def settled(attempt):
         return attempt["delivery"] == "offered"
     if attempt.get("path") == "steer":
         return attempt["writer"] == "replied" and attempt["delivery"] in ("accepted", "rejected")
-    return (attempt.get("writer") == "exited" and attempt.get("delivery") == "accepted"
-            and attempt.get("resume") != "warning" and attempt.get("activity") == "completed")
+    # An accepted hint is delivered. Any end of its turn frees the thread, including after a resume warning.
+    return _accepted_wake(attempt) and attempt.get("activity") in ("completed", "failed", "interrupted", "unobserved")
+
+
+def _accepted_wake(attempt):
+    return (attempt.get("path") not in ("mcp", "steer") and attempt.get("writer") == "exited"
+            and attempt.get("delivery") == "accepted")
+
+
+def _check_unobserved(adapter, attempt):
+    """The accepted turn left the readable window. Only a later turn on a positively idle thread shows that."""
+    if not _accepted_wake(attempt) or settled(attempt):
+        return
+    try:
+        latest = adapter.prepare()
+    except Hold:
+        return  # Busy, queued or locked. Keep holding.
+    if latest and latest not in (attempt["prior_turn"], attempt.get("turn_id")):
+        attempt["activity"] = "unobserved"
 
 
 def _record(db, binding, target, path, events, **fields):
@@ -242,19 +267,22 @@ def _send(db, root, cfg, adapter, attempt, events, selected):
 def cycle(root, *, mcp_client=None):
     cfg = registration(root, passive=mcp_client is not None)
     target = cfg["target"]
-    binding = hashlib.sha256(json.dumps(cfg, sort_keys=True).encode()).hexdigest()
+    binding = scope_binding(cfg)
+    legacy = hashlib.sha256(json.dumps(cfg, sort_keys=True).encode()).hexdigest()
     with closing(journal(root)) as db:
         # Serialize all mechanisms in the same private journal. Never let a
         # passive tool result perform daemon I/O or settle a previous launch.
         db.execute("BEGIN IMMEDIATE")
-        records = db.execute("SELECT binding,started,details FROM attempts ORDER BY rowid").fetchall()
-        if records and records[-1][0] != binding:
-            raise Hold("registration_changed")
-        records = [row for row in records if json.loads(row[2])["delivery"] != "cancelled"]
+        db.execute("UPDATE attempts SET binding=? WHERE binding=?", (binding, legacy))
+        records = db.execute(f"SELECT a.id,a.started,a.details FROM attempts a WHERE {_IN_SCOPE} ORDER BY a.rowid",
+                             (binding,)).fetchall()
+        # An unresolved attempt holds its own thread. It stays in the journal if the owner registers another.
+        mine = [row for row in records if target.get("thread")
+                and (json.loads(row[2])["target"] or {}).get("thread") == target["thread"]]
         pending, unread = refresh(db, cfg, mcp_client)
         active_wake = None
-        if records:
-            last = json.loads(records[-1][2])
+        if mine:
+            last = json.loads(mine[-1][2])
             active_steer = (last.get("path") == "steer" and last["delivery"] == "accepted"
                             and last.get("activity") not in ("completed", "failed", "interrupted"))
             if not settled(last) or (active_steer and mcp_client is None):
@@ -263,13 +291,14 @@ def cycle(root, *, mcp_client=None):
                     return None
                 with codex.connect(target) as adapter:
                     adapter.reconcile(last)
+                    _check_unobserved(adapter, last)
                 db.execute("BEGIN IMMEDIATE")
-                if db.execute("SELECT details FROM attempts WHERE id=?", (last["id"],)).fetchone()[0] != records[-1][2]:
+                if db.execute("SELECT details FROM attempts WHERE id=?", (last["id"],)).fetchone()[0] != mine[-1][2]:
                     return "held_for_reconciliation"
                 save(db, last)
                 if (last.get("path") == "wake" and last.get("activity") == "inProgress"
                         and last["delivery"] == "accepted" and last["writer"] == "exited"
-                        and last.get("resume") != "warning" and last.get("turn_id")):
+                        and last.get("turn_id")):
                     active_wake = last["turn_id"]
                 if not settled(last) and not active_wake:
                     return "held_for_reconciliation"
@@ -278,18 +307,21 @@ def cycle(root, *, mcp_client=None):
                 if not (active_steer or active_wake) or not pending:
                     return "activity_seen"
                 db.execute("BEGIN IMMEDIATE")
-                latest = db.execute("""SELECT id FROM attempts WHERE json_extract(details, '$.delivery')
-                                       IS NOT 'cancelled' ORDER BY rowid DESC LIMIT 1""").fetchone()
-                if latest[0] != last["id"]:
+                latest = db.execute(f"SELECT a.id FROM attempts a WHERE {_IN_SCOPE} ORDER BY a.rowid DESC LIMIT 1",
+                                    (binding,)).fetchone()
+                if latest[0] != records[-1][0]:
                     return "held_for_reconciliation"
                 pending, unread = refresh(db, cfg)
         if mcp_client is None:
             pending = [e for e in pending if e["priority"] != "informational"]
         else:
             pending = [e for e in pending if e in unread]
-        if not pending or len(records) >= cfg["max_hints"] or (records and now() < records[-1][1] + 30000):
+        held = ("idle" if not pending
+                else "lifetime_cap" if "max_hints" in cfg and len(records) >= cfg["max_hints"]
+                else "cooldown" if records and now() < records[-1][1] + 30000 else None)
+        if held:
             db.commit()
-            return "idle" if not pending else "budget_or_cooldown"
+            return held
         if mcp_client is not None:
             if registration(root, passive=True) != cfg:
                 raise Hold("changed_before_dispatch")
@@ -364,8 +396,7 @@ def main():
             status = "check_registration_or_use_pull"
         print(json.dumps({"state": status}), flush=True)
         remaining = stop - time.monotonic()
-        if (args.inspect or remaining <= 0 or status in ("disabled", "expired", "access_denied", "scope_mismatch",
-                                                        "registration_changed", "invalid_registration")):
+        if (args.inspect or remaining <= 0 or status in ("disabled", "expired", "access_denied")):
             return 0 if status in ("idle", "activity_seen", "queued", "steered") else 1
         time.sleep(min(delay, remaining))
         if time.monotonic() >= stop:

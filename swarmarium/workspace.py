@@ -1,4 +1,4 @@
-"""Portable, bounded snapshots of explicitly selected project files."""
+"""Portable snapshots of explicitly selected project files."""
 
 from __future__ import annotations
 
@@ -14,14 +14,20 @@ from typing import Any
 
 from .models import ValidationError, canonical_json
 
-MAX_BYTES = 512 * 1024
-MAX_FILES = 128
+# The authority stores a manifest as one row. SQLite refuses rows over 1,000,000,000 bytes.
+MAX_MANIFEST_BYTES = 999_000_000
 _REQUIRED = {"objective", "criteria", "stage", "procedure", "completed", "next_action", "review_stop"}
 _OPTIONAL = {"unresolved", "rejected"}
 
 
 def _invalid(message: str) -> ValidationError:
     return ValidationError("INVALID_CHECKPOINT", message)
+
+
+def _check_size(size: int) -> None:
+    if size > MAX_MANIFEST_BYTES:
+        raise _invalid(f"Selected files need {size} bytes once encoded. The authority can store "
+                       f"{MAX_MANIFEST_BYTES} per checkpoint. Split them across checkpoints.")
 
 
 def _text(value: Any) -> bool:
@@ -69,9 +75,8 @@ def validate_manifest(manifest: Any) -> str:
     _validate_progress(manifest["progress"])
     _path(manifest["entrypoint"])
     files = manifest["files"]
-    if not isinstance(files, list) or not 1 <= len(files) <= MAX_FILES:
-        raise _invalid(f"Select 1 to {MAX_FILES} files")
-    total = 0
+    if not isinstance(files, list) or not files:
+        raise _invalid("Select at least one file")
     seen: set[str] = set()
     parents: dict[str, str] = {}
     for item in files:
@@ -89,23 +94,19 @@ def validate_manifest(manifest: Any) -> str:
                 raise _invalid("Colliding directory paths")
         seen.add(key)
         encoded = item["data"]
-        if not isinstance(encoded, str) or len(encoded) > 4 * ((MAX_BYTES + 2) // 3):
-            raise _invalid("Invalid or oversized base64 file")
+        if not isinstance(encoded, str):
+            raise _invalid("Invalid base64 file")
         try:
             data = base64.b64decode(encoded, validate=True)
         except (ValueError, binascii.Error) as exc:
             raise _invalid("Invalid base64 file") from exc
-        total += len(data)
-        if total > MAX_BYTES:
-            raise _invalid("Selected files exceed 512 KiB")
         if hashlib.sha256(data).hexdigest() != item["sha256"]:
             raise _invalid("Checkpoint file digest mismatch")
     if not any(item["path"] == manifest["entrypoint"] for item in files):
         raise _invalid("The entrypoint must be one of the retained files")
     raw = canonical_json(manifest)
     try:
-        if len(raw.encode("utf-8")) > 768 * 1024:
-            raise _invalid("Checkpoint manifest exceeds 768 KiB")
+        _check_size(len(raw.encode("utf-8")))
     except UnicodeEncodeError as exc:
         raise _invalid("Invalid Unicode in manifest") from exc
     return raw
@@ -116,10 +117,8 @@ def build_manifest(root: Path, entrypoint: str, files: list[str], progress: dict
     root = root.resolve(strict=True)
     _validate_progress(progress)
     names = [entrypoint, *(f for f in files if f != entrypoint)]
-    if len(names) > MAX_FILES:
-        raise _invalid(f"Select at most {MAX_FILES} files")
     entries = []
-    remaining = MAX_BYTES
+    encoded = 0
     for name in names:
         path = root
         for part in _path(name):
@@ -129,13 +128,12 @@ def build_manifest(root: Path, entrypoint: str, files: list[str], progress: dict
                 raise _invalid("Linked files and directories cannot be shared")
         if not stat.S_ISREG(info.st_mode) or not path.resolve(strict=True).is_relative_to(root):
             raise _invalid("Share only regular files under the selected root")
+        encoded += 4 * ((info.st_size + 2) // 3)
+        _check_size(encoded)  # Explain the ceiling before reading the content.
         with path.open("rb") as source:
             if not os.path.samestat(info, os.fstat(source.fileno())):
                 raise _invalid("Selected file changed before it could be read")
-            data = source.read(remaining + 1)
-        remaining -= len(data)
-        if remaining < 0:
-            raise _invalid("Selected files exceed 512 KiB")
+            data = source.read()
         entries.append({"path": name, "sha256": hashlib.sha256(data).hexdigest(),
                         "data": base64.b64encode(data).decode("ascii")})
     manifest = {"entrypoint": entrypoint, "progress": progress, "files": entries}

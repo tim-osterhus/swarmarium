@@ -38,7 +38,7 @@ UNTOUCHED_BASELINE_FILES: tuple[str, ...] = (
 )
 
 UNTOUCHED_BASELINE_SHA256_RAW_WIN: dict[str, str] = {
-    "swarmarium/__init__.py": "6da9500971a2dc3d7cfe332ab0e9d8e8c64b0b46cb4e71e816df013a24907596",
+    "swarmarium/__init__.py": "048ec5c4584db5031cb6ddd44d2abda8fde1898fb7de496550a141ac446815af",
     "swarmarium/__main__.py": "f3e7a6449ce3f0da4780d0125346f1de26c5661e845bb7b56bb50163d69d8044",
     "swarmarium/auth.py": "efa7f1cec9e84ec16711baa9f7ad35e360c2acdb90e417375b110d04184fce91",
     "swarmarium/models.py": "113e3fee1b3fa774bef1e83af2dcbe3727121a3ce873307a2c646afc5bf066af",

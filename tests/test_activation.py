@@ -191,8 +191,10 @@ def test_warning_and_conflicting_writer_preserve_result(rig, monkeypatch):
             r.run()
     assert r.entries() == original
     r.d.activity = "completed"
-    assert r.run() == "held_for_reconciliation"
+    # The exact turn completed. That evidence resolves the warning, which stays in the record.
+    assert r.run() == "activity_seen"
     assert r.entries()[0] == original[0] | {"activity": "completed", "turn_id": "new"}
+    assert r.run() == "idle"
 
 
 def test_offline_busy_revocation_and_retry(rig, monkeypatch):
@@ -233,17 +235,16 @@ def test_opt_in_scope_expiry_budget_and_cooldown(rig):
     r.d.activity = "completed"
     assert r.run() == "activity_seen"
     r.inbox()
-    assert r.run() == "budget_or_cooldown"
+    assert r.run() == "cooldown"
     r.p.clock.advance(31000)
     assert r.run() == "queued"
     assert r.run() == "activity_seen"
     r.inbox()
     r.p.clock.advance(31000)
-    assert r.run() == "budget_or_cooldown"
+    assert r.run() == "lifetime_cap"
     assert r.d.calls == 2
     r.update(max_hints=3)
-    with pytest.raises(codex.Hold, match="registration_changed"):
-        r.run()
+    assert r.run() == "queued" and r.d.calls == 3
 
 
 def test_eligible_assignment_requires_current_offer_and_session(tmp_path, monkeypatch):
@@ -276,7 +277,7 @@ def test_cli_fixed_hint_zero_exit_masked_resume(rig, monkeypatch):
     monkeypatch.setattr(subprocess, "run", invoke)
     result = codex.Codex(t, None).dispatch()
     assert result["queue_id"] == qid and result["delivery"] == "accepted" and result["resume"] == "warning"
-    assert not wake.settled(result | {"activity": "completed"})
+    assert not wake.settled(result) and wake.settled(result | {"activity": "completed"})
 
 
 def test_two_listeners_one_committed_intent(rig):
@@ -365,3 +366,9 @@ def test_completion_is_an_independent_event(tmp_path, monkeypatch):
                                     artifact_sha256="a"*64, verdict="APPROVE")
         assert r.run() == "queued"
         assert r.entries("signals")[0]["kind"] == "completion"
+
+def test_watches_and_pending_events_span_pages(rig):
+    ids = [rig.inbox() for _ in range(103)]
+    rig.update(steer_orders=ids)
+    assert rig.run() == "queued"
+    assert len(rig.entries("signals")) == len(ids)

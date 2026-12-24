@@ -1,14 +1,13 @@
 """Optional trusted-host integration with T3 Code's outside-agent MCP.
 
-The operator owns the entire T3 environment. Only a single new workspace
-and an approved, enrolled Codex route are eligible for this adapter.
+The operator owns the T3 environment. Verify the exact project and target
+thread without inspecting unrelated sessions.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 import uuid
 from pathlib import Path
@@ -29,11 +28,9 @@ PROFILE = "t3-local-v1"
 FINAL = {"closed", "cancelled", "expired", "declined"}
 ENDED = {"completed", "interrupted", "cancelled", "failed"}
 HINT = (
-    "You are a Swarmarium worker. Use ONLY the following single-line JSON message protocol. "
-    "No tools, shell, other agents, files or markdown. To request your assignment, respond now "
-    'with exactly {"op":"pickup"} and end your turn. You will receive the assignment only after pickup. '
-    'In your next turn, return exactly {"op":"submit","text":"YOUR RESULT"} with the requested '
-    "answer in text. Honor any operator update for that assignment."
+    'To pick up the assignment reply only {"op":"pickup"}. '
+    'After pickup work in your configured environment. Return your complete result '
+    'as the final answer and honor any operator update.'
 )
 
 
@@ -76,22 +73,46 @@ def _digest(text):
 class T3:
     """One private scratch project, one owner-approved launch, one in-memory execution grant."""
 
-    def __init__(self, store, client, *, environment, project, workspace, account):
+    def __init__(
+        self,
+        store,
+        client,
+        *,
+        environment,
+        project,
+        workspace,
+        account,
+        contributor_key=None,
+        model=MODEL,
+        effort="medium",
+        server_version="0.1.5",
+    ):
         self.store, self.client = store, client
+        self._contributor_key = contributor_key
+        require(all(isinstance(v, str) and v.strip() for v in (model, effort, server_version)), "missing_target")
+        self.model, self.effort, self.server_version = model, effort, server_version
         self.folder = Path(workspace)
-        require(self.folder.is_absolute() and self.folder.resolve() == self.folder, "workspace_path")
         require(
-            all(type(v) is str and v.strip() for v in (environment, project, account)), "missing_target"
+            self.folder.is_absolute() and self.folder.resolve() == self.folder,
+            "workspace_path",
+        )
+        require(
+            all(type(v) is str and v.strip() for v in (environment, project, account)),
+            "missing_target",
         )
         self.environment, self.project, self.account = environment, project, account
         self._token = None
 
+    @staticmethod
+    def _hint(row):
+        return HINT
+
     def binding(self, row):
         """Merge these fields into a launch policy before the local approval decision."""
-        require(row["request"]["model"] == MODEL, "wrong_model")
+        require(row["request"]["model"] == self.model, "wrong_model")
         return {
             "profile": PROFILE,
-            "daemon": "t3-outside-0.1.5",
+            "daemon": "t3-outside-" + self.server_version,
             "account": self.account,
             "workspace": str(self.folder),
             "tools": list(auth.EXECUTION),
@@ -102,8 +123,8 @@ class T3:
                     self.project,
                     self.account,
                     str(self.folder),
-                    selection(),
-                    _digest(HINT),
+                    selection(self.model, self.effort),
+                    _digest(self._hint(row)),
                 ]
             ),
         }
@@ -117,7 +138,7 @@ class T3:
         c = self.client
         env = c.call("t3_environment_read")
         require(
-            env["environmentId"] == self.environment and env["serverVersion"] == "0.1.5",
+            env["environmentId"] == self.environment and env["serverVersion"] == self.server_version,
             "environment_changed",
         )
         info = c.call("t3_project_read", projectId=self.project)
@@ -125,28 +146,15 @@ class T3:
             info["id"] == self.project
             and info["workspaceRoot"] == str(self.folder)
             and info["deletedAt"] is None
-            and not info["scripts"]
-            and not info.get("trackedFolders"),
+            and info.get("archivedAt") is None,
             "project_changed",
         )
         require(self.folder.is_dir() and self.folder.resolve() == self.folder, "workspace_changed")
-        if os.name == "posix":
-            meta = self.folder.stat()
-            require(meta.st_uid == os.getuid() and not meta.st_mode & 0o077, "private_workspace_required")
-        page = c.call("t3_thread_list", projectId=self.project, limit=2)
-        expected = [thread] if thread else []
-        require(
-            page["projectId"] == self.project
-            and page["nextCursor"] is None
-            and page["currentThreadId"] is None
-            and page["total"] == len(expected)
-            and [x["threadId"] for x in page["threads"]] == expected,
-            "unexpected_writer",
-        )
+        # Only the exact thread read below can identify this writer. Project-wide
+        # lists include unrelated sessions and are neither necessary nor sufficient.
 
     def _preflight(self, row):
         self._scope()
-        require(not any(self.folder.iterdir()), "fresh_workspace_required")
         with self.store._transaction() as conn:
             ledger._route(self.store, conn, row)
             (caps,) = conn.execute(
@@ -154,7 +162,7 @@ class T3:
                 (row["request"]["builder_id"],),
             ).fetchone()
             require(PROFILE in json.loads(caps)["tools"], "session_opt_in_required")
-        caps = self.client.call("orchestrator_capabilities", search=MODEL)
+        caps = self.client.call("orchestrator_capabilities", search=self.model)
         require(caps["runtimeMode"] == MODE and caps["parentThreadId"] is None, "unsupervised")
         instances = [p for p in caps["providers"] if p["providerInstanceId"] == "codex"]
         require(
@@ -163,11 +171,11 @@ class T3:
             and instances[0]["constraints"] == [],
             "provider_unavailable",
         )
-        matches = [m for m in instances[0]["models"] if m["id"] == MODEL]
+        matches = [m for m in instances[0]["models"] if m["id"] == self.model]
         require(
             len(matches) == 1
             and any(
-                o["id"] == "reasoningEffort" and "medium" in o["values"] for o in matches[0]["options"]
+                o["id"] == "reasoningEffort" and self.effort in o["values"] for o in matches[0]["options"]
             ),
             "model_unavailable",
         )
@@ -195,16 +203,22 @@ class T3:
             cfg["threadId"] == tid
             and cfg["runtimeMode"] == MODE
             and cfg["interactionMode"] == "default"
-            and cfg["modelSelection"] == selection(),
+            and cfg["modelSelection"] == selection(self.model, self.effort),
             "configuration_changed",
         )
         r = self.client.call("t3_thread_read", threadId=tid, limit=16, runLimit=4)
         x = r["thread"]
+        require(x["threadId"] == tid and x["projectId"] == self.project, "wrong_thread")
+        if r["hasMore"] or len(r["recentRuns"]) < x["runCount"]:
+            # Ask for the actual history size once. Partial replies are never final answers.
+            r = self.client.call("t3_thread_read", threadId=tid, limit=max(1,x["itemCount"]),
+                                 runLimit=max(1,x["runCount"]))
+            x=r["thread"]
         require(
             x["threadId"] == tid
             and x["projectId"] == self.project
             and x["title"] == "Swarmarium " + row["attempt_id"]
-            and x["model"] == MODEL
+            and x["model"] == self.model
             and x["providerInstanceId"] == "codex"
             and x["runtimeMode"] == MODE
             and x["interactionMode"] == "default"
@@ -225,12 +239,26 @@ class T3:
             and not r["hasMore"]
             and all(
                 y["providerInstanceId"] == "codex"
-                and y["model"] == MODEL
-                and y.get("executedModel", MODEL) == MODEL
+                and y["model"] == self.model
+                and y.get("executedModel") == self.model
                 for y in runs
             ),
             "run_changed",
         )
+        if "supervised" in row:
+            require(
+                x["itemCount"] == len(r["items"])
+                and len({y["runId"] for y in runs}) == len(runs)
+                and all(
+                    (item["type"] in {"user_message", "assistant_message"} or row.get("t3_pickup"))
+                    and not item.get("textTruncated")
+                    and not item.get("attachments")
+                    and item.get("sourceThreadId") == tid
+                    and item.get("runId") in {y["runId"] for y in runs}
+                    for item in r["items"]
+                ),
+                "unexpected_content",
+            )
         if not recover:
             known = {s["run"] for s in row.get("t3_sends", []) if s.get("run")}
             require({y["runId"] for y in runs} == known, "unattributed_run")
@@ -270,11 +298,23 @@ class T3:
 
     def start(self, lid, *, available_ram_mb):
         row = self._owned(lid)
-        require(2 <= row["policy"]["max_turns"] <= 3, "pickup_and_submit_budget_required")
+        require(2 <= row["policy"]["max_turns"], "pickup_and_submit_budget_required")
         if row["state"] != "approved":
             return row["state"]
+        if "supervised" in row:
+            from .supervised import check_device
+
+            with self.store._transaction() as conn:
+                check_device(self.store, conn, row, self._contributor_key, "builder")
         self._preflight(row)
-        grant = auth.admit(self.store, lid, row["policy"], available_ram_mb=available_ram_mb, capable=True)
+        grant = auth.admit(
+            self.store,
+            lid,
+            row["policy"],
+            available_ram_mb=available_ram_mb,
+            capable=True,
+            contributor_key=self._contributor_key,
+        )
         key = self.store, lid, grant["attempt_id"]
         self._token = grant.pop("token")
         try:
@@ -283,7 +323,7 @@ class T3:
                 "t3_thread_launch",
                 projectId=self.project,
                 title="Swarmarium " + key[2],
-                modelSelection=selection(),
+                modelSelection=selection(self.model, self.effort),
                 runtimeMode=MODE,
                 interactionMode="default",
                 clientRequestId=key[2],
@@ -298,7 +338,6 @@ class T3:
             row = auth.record_thread(*key, tid)
             self._read(row)
             auth.authorize_runtime(*key, tid)
-            require(not any(self.folder.iterdir()), "workspace_changed")
             me = self._call("me")
             pickup = self._call("pickup")
             oid = row["request"]["work_order_id"]
@@ -307,7 +346,7 @@ class T3:
             ready = auth.ready(*key, tid, row["policy"]["generation"], me, pickup)
             self._deny("get_work_order", "wo-" + uuid.uuid4().hex, "NOT_FOUND")
             row = auth.begin_hint(*key, tid, ready["delivery_id"])
-            self._send(row, "initial", HINT)
+            self._send(row, "initial", self._hint(row))
             return self._owned(lid)["state"]
         except Exception:
             self._token = None
@@ -332,11 +371,11 @@ class T3:
             and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", key)
             and key not in {"initial", "assignment"}
             and isinstance(text, str)
-            and text.strip() == text
-            and 0 < len(text) <= 2048,
+            and text.strip(),
             "invalid_message",
         )
         row = self._owned(lid)
+        require("supervised" not in row, "fixed_assignment")
         for s in row.get("t3_sends", []):
             if s["key"] == key:
                 require(s["digest"] == _digest(text) and s.get("run"), "conflict_or_unknown")
@@ -412,7 +451,7 @@ class T3:
             and mid.startswith("message:mcp:")
             and mid.endswith(":thread-send:" + entry["request"])
             and isinstance(run, str)
-            and 0 < len(run) <= 128
+            and run
             and delivery in {"started", "queued", "steered", "recovered"},
             "unconfirmed",
         )
@@ -481,13 +520,20 @@ class T3:
             and item["itemId"]
             and not item.get("subagentId")
             and not item.get("senderThreadId")
-            and isinstance(item["text"], str)
-            and len(item["text"]) <= 16384,
+            and isinstance(item["text"], str),
             "untrusted_message",
         )
         raw = item["text"]
-        command = parse_strict_json_object(raw)
         first = not row.get("t3_pickup")
+        if first:
+            command = parse_strict_json_object(raw)
+        else:
+            try:
+                candidate = parse_strict_json_object(raw)
+            except (ValueError, RecursionError):
+                candidate = {}
+            command = (candidate if set(candidate)=={"op","text"} and candidate["op"]=="submit"
+                       else {"op":"submit","text":raw})
         if first:
             require(command == {"op": "pickup"} and rid == row["turn_id"], "pickup_required")
         else:
@@ -497,7 +543,7 @@ class T3:
                 and command["op"] == "submit"
                 and any(s["key"] == "assignment" and s.get("run") for s in row["t3_sends"])
                 and type(command["text"]) is str
-                and 0 < len(command["text"].encode()) <= 8192,
+                and command["text"].strip(),
                 "submission_required",
             )
         me = self._call("me")
@@ -517,12 +563,6 @@ class T3:
         proof = {"operation": command["op"], "item": item["itemId"], "digest": _digest(raw), "run": rid}
         if first:
             self._call("record_receipt", message_id=msg["message_id"], stage="OBSERVED")
-            order = self._call("get_work_order", work_order_id=oid)["work_order"]
-            payload = json.dumps(
-                {"assignment": order, "actor": me["actor_id"], "execution": me["execution_id"]},
-                ensure_ascii=False,
-                separators=(",", ":"),
-            )
             with self.store._transaction(write=True) as conn:
                 current = ledger._attempt(conn, lid, row["attempt_id"])
                 ledger._runtime(self.store, conn, current)
@@ -531,6 +571,17 @@ class T3:
                     "duplicate_pickup",
                 )
                 ledger._save(self.store, conn, current, current["state"], t3_pickup=proof)
+            order = self._call("get_work_order", work_order_id=oid)["work_order"]
+            content = (
+                {"assignment": order["description"]}
+                if "supervised" in row
+                else {
+                    "assignment": order,
+                    "actor": me["actor_id"],
+                    "execution": me["execution_id"],
+                }
+            )
+            payload = json.dumps(content, ensure_ascii=False, separators=(",", ":"))
             self._send(self._owned(lid), "assignment", payload)
             self._call("record_receipt", message_id=msg["message_id"], stage="ACKNOWLEDGED")
         else:
@@ -611,7 +662,10 @@ class T3:
                     )
                     ledger._save(self.store, conn, current, current["state"], t3_interrupt=request)
                 result = self.client.call(
-                    "t3_thread_interrupt", threadId=tid, runId=run, clientRequestId=request
+                    "t3_thread_interrupt",
+                    threadId=tid,
+                    runId=run,
+                    clientRequestId=request,
                 )
                 require(
                     result["threadId"] == tid

@@ -18,6 +18,10 @@ Start with Codex. Obtain local owner approval, verify harness capabilities, set 
 
 The optional [T3 bridge](t3.md) lets a local owner launch one scoped worker. A controlled test with T3 Code 0.1.5 and GPT-6.2 Sol Medium verified automatic enrollment, a follow-up delivered to the active run, review of the updated answer and a single settlement after reconnecting. The test used a synthetic order and separate roles under one operator. Other T3 versions, models and independent operators still need qualification.
 
+## Owner agents and delegation · 0.4.0 Developer Preview
+
+An owner can connect an [existing agent thread](ordinary-worker.md) with its usual tools and permissions, or approve one [Codex launch](codex-launch.md) on it. [Standing policies](standing-policy.md) let a designated dispatcher admit matching orders. [Capability selection](capability-selection.md) and the [supervised handoff](supervised.md) hold work when consent, access, budget or proof is missing. Evidence so far comes from offline tests with synthetic owners. Independent owners on separate machines, live provider work and an enforced shared-project environment still need qualification.
+
 ## Further qualification
 
 - Test genuine allowance exhaustion and cross-provider continuation with consenting owners. Preserve mandatory review and distinguish declared units from actual usage.

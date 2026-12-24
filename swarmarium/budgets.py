@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     from swarmarium.store import SqliteStore
 
 _MAX = (1 << 53) - 1
+UNLIMITED = _MAX  # A contribution without its own cap. The project budget still applies.
 _OFFER = {"pool", "unit", "agents", "models", "parallel", "reset_at_ms", "expires_at_ms"}
 _WINDOW = {"pool", "reset_at_ms"}
 _RESERVE = _WINDOW | {"unit", "operation_id", "work_order_id", "expected_version", "fence_token", "model", "amount"}
@@ -46,7 +47,7 @@ def _validate_offer(data: dict) -> None:
         raise ValidationError("VALIDATION_ERROR", "Expected tokens or requests")
     for field in ("agents", "models"):
         values = data[field]
-        if not isinstance(values, list) or not 1 <= len(values) <= 64:
+        if not isinstance(values, list) or not values:
             raise ValidationError("VALIDATION_ERROR", "Specify eligible agents and models")
         for value in values:
             if field == "agents":
@@ -139,69 +140,80 @@ def device_action(store: SqliteStore, token: str, action: str, data: dict) -> di
     with store._transaction(write=action != "status") as conn:
         project = store._project_in_txn(conn)
         grant = store._device_in_txn(conn, token, validate_actor_id(data["installation_id"]), project)
-        unit, _ = _project(conn)
-        now = store._now_ms()
-        issuer = grant["device_id"]
-        if action == "settle":
-            _label(data["operation_id"])
-            actual = _amount(data["actual"], "actual")
-            row = conn.execute(
-                """SELECT actual FROM budget_operations JOIN budget_windows USING (member_id,pool,reset_at_ms)
-                   WHERE operation_id=? AND issuer=?""", (data["operation_id"], issuer),
-            ).fetchone()
-            if row is None:
-                raise NotFoundError("UNKNOWN_OPERATION", "No matching reservation")
-            if row[0] is None:
-                if conn.execute("SELECT 1 FROM sqlite_schema WHERE name='launches'").fetchone() and conn.execute(
-                    "SELECT 1 FROM launches WHERE attempt_id=? AND unresolved=1", (data["operation_id"],),
-                ).fetchone():
-                    raise ConflictError("LAUNCH_PENDING", "Only confirmed launch closure can settle this operation")
-                conn.execute("UPDATE budget_operations SET actual=?, settled_ms=? WHERE operation_id=?",
-                             (actual, now, data["operation_id"]))
-            elif row[0] != actual:
-                raise ConflictError("SETTLEMENT_CONFLICT", "Actual usage already recorded")
-            return {"actual": actual, "replayed": row[0] is not None}
-
-        _label(data["pool"])
-        key = (grant["member_id"], data["pool"], _amount(data["reset_at_ms"], "reset_at_ms", 1))
-        row = _window(conn, key)
-        if action == "offer":
-            _validate_offer(data)
-            if data["unit"] != unit:
-                raise ConflictError("UNIT_MISMATCH", "Use the project accounting unit")
-            if data["expires_at_ms"] <= now:
-                raise ConflictError("OFFER_EXPIRED", "Consent has expired")
-            offer = canonical_json({k: data[k] for k in _DEVICE["offer"]})
-            if row is None:
-                if conn.execute(
-                    "SELECT 1 FROM budget_windows WHERE member_id=? AND pool=? AND reset_at_ms>?",
-                    (*key[:2], now),
-                ).fetchone():
-                    raise ConflictError("WINDOW_OVERLAP", "An existing window has not reset")
-                conn.execute("INSERT INTO budget_windows VALUES (?, ?, ?, ?, ?, ?, NULL)",
-                             (*key, issuer, offer, now))
-            elif row != (issuer, offer, None):
-                raise ConflictError("WINDOW_CONFLICT", "Cannot replace an existing contribution")
-            return {"capacity": data["capacity"], "replayed": row is not None}
-
-        if row is None or row[0] != issuer:
-            raise NotFoundError("UNKNOWN_WINDOW", "No matching contribution")
-        if action == "withdraw":
-            conn.execute("""UPDATE budget_windows SET withdrawn_ms=? WHERE member_id=? AND pool=?
-                            AND reset_at_ms=? AND withdrawn_ms IS NULL""", (now, *key))
-            return {"withdrawn": True}
-        offer = json.loads(row[1])
-        totals = _totals(conn, key)
-        active = row[2] is None and now < offer["expires_at_ms"]
-        return {"active": active, **totals, "remaining": max(0, offer["capacity"] - sum(totals.values())) if active else 0}
+        return _device_action(store, conn, grant, action, data)
 
 
-def check_capacity(conn, key, offer, amount):
+def _device_action(store, conn, grant, action, data, *, reason="WITHDRAWN"):
+    """Inside the caller's transaction, after verifying the exact contributing device."""
+    unit, _ = _project(conn)
+    now = store._now_ms()
+    issuer = grant["device_id"]
+    if action == "settle":
+        _label(data["operation_id"])
+        actual = _amount(data["actual"], "actual")
+        row = conn.execute(
+            """SELECT actual FROM budget_operations JOIN budget_windows USING (member_id,pool,reset_at_ms)
+               WHERE operation_id=? AND issuer=?""", (data["operation_id"], issuer),
+        ).fetchone()
+        if row is None:
+            raise NotFoundError("UNKNOWN_OPERATION", "No matching reservation")
+        if row[0] is None:
+            if conn.execute("SELECT 1 FROM sqlite_schema WHERE name='launches'").fetchone() and conn.execute(
+                "SELECT 1 FROM launches WHERE attempt_id=? AND unresolved=1", (data["operation_id"],),
+            ).fetchone():
+                raise ConflictError("LAUNCH_PENDING", "Only confirmed launch closure can settle this operation")
+            conn.execute("UPDATE budget_operations SET actual=?, settled_ms=? WHERE operation_id=?",
+                         (actual, now, data["operation_id"]))
+        elif row[0] != actual:
+            raise ConflictError("SETTLEMENT_CONFLICT", "Actual usage already recorded")
+        return {"actual": actual, "replayed": row[0] is not None}
+
+    _label(data["pool"])
+    key = (grant["member_id"], data["pool"], _amount(data["reset_at_ms"], "reset_at_ms", 1))
+    row = _window(conn, key)
+    if action == "offer":
+        _validate_offer(data)
+        if data["unit"] != unit:
+            raise ConflictError("UNIT_MISMATCH", "Use the project accounting unit")
+        if data["expires_at_ms"] <= now:
+            raise ConflictError("OFFER_EXPIRED", "Consent has expired")
+        offer = canonical_json({k: data[k] for k in _DEVICE["offer"]})
+        if row is None:
+            if conn.execute(
+                "SELECT 1 FROM budget_windows WHERE member_id=? AND pool=? AND reset_at_ms>?",
+                (*key[:2], now),
+            ).fetchone():
+                raise ConflictError("WINDOW_OVERLAP", "An existing window has not reset")
+            conn.execute("INSERT INTO budget_windows VALUES (?, ?, ?, ?, ?, ?, NULL)",
+                         (*key, issuer, offer, now))
+        elif row != (issuer, offer, None):
+            raise ConflictError("WINDOW_CONFLICT", "Cannot replace an existing contribution")
+        return {"capacity": data["capacity"], "replayed": row is not None}
+
+    if row is None or row[0] != issuer:
+        raise NotFoundError("UNKNOWN_WINDOW", "No matching contribution")
+    if action == "withdraw":
+        conn.execute("""UPDATE budget_windows SET withdrawn_ms=? WHERE member_id=? AND pool=?
+                        AND reset_at_ms=? AND withdrawn_ms IS NULL""", (now, *key))
+        from .supervised import stop_affected
+        stop_affected(store, conn, reason, window=key)
+        return {"withdrawn": True}
+    offer = json.loads(row[1])
+    totals = _totals(conn, key)
+    active = row[2] is None and now < offer["expires_at_ms"]
+    return {"active": active, **totals, "remaining": max(0, offer["capacity"] - sum(totals.values())) if active else 0}
+
+
+def check_coverage(conn, key, offer, amount):
     _, cap = _project(conn)
     if sum(_totals(conn, key).values()) + amount > offer["capacity"]:
         raise ConflictError("CONTRIBUTION_EXHAUSTED", "Insufficient contributed units in this window")
     if sum(_totals(conn).values()) + amount > cap:
         raise ConflictError("PROJECT_EXHAUSTED", "Insufficient project budget")
+
+
+def check_capacity(conn, key, offer, amount):
+    check_coverage(conn, key, offer, amount)
     # Unknown outcomes remain in flight, even across an allowance reset.
     in_flight = conn.execute(
         "SELECT COUNT(*) FROM budget_operations WHERE member_id=? AND pool=? AND actual IS NULL", key[:2],

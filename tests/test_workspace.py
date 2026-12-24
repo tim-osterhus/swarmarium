@@ -9,7 +9,7 @@ import pytest
 
 from swarmarium.client import SwarmariumAPIError, SwarmariumClient
 from swarmarium.models import ValidationError
-from swarmarium.workspace import MAX_BYTES, build_manifest, restore_manifest, validate_manifest
+from swarmarium.workspace import build_manifest, restore_manifest, validate_manifest
 
 PROGRESS = dict(objective="Review patch", criteria="Exact digest", stage="Review",
                 procedure="Review steps v1", completed="Evidence retained",
@@ -65,12 +65,9 @@ def test_checkpoint_rejects_ambiguous_directory_names_before_restore(tmp_path):
     assert not (tmp_path / "out").exists()
 
 
-def test_checkpoint_rejects_links_and_oversized_or_tampered_files(tmp_path):
+def test_checkpoint_rejects_links_and_tampered_files(tmp_path):
     (tmp_path / "map").write_text("Instructions")
     manifest = build_manifest(tmp_path, "map", [], PROGRESS)
-    (tmp_path / "large").write_bytes(b"x" * MAX_BYTES)
-    with pytest.raises(ValidationError):
-        build_manifest(tmp_path, "map", ["large"], PROGRESS)
     for override in ({"sha256": "f" * 64}, {"data": "!"}):
         bad = copy.deepcopy(manifest)
         bad["files"][0].update(override)

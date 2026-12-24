@@ -17,7 +17,6 @@ from .enrollment_cli import (
     EnrollmentFileError, make_private_directory, open_new_private_file, require_private,
 )
 from .models import ConflictError, ValidationError, hash_request, validate_actor_id, validate_sha256
-from .workspace import MAX_BYTES
 
 
 def _uncertain() -> ConflictError:
@@ -52,11 +51,9 @@ def _read_input(path: Path, digest: str) -> bytes:
         with path.open("rb") as stream:
             if not os.path.samestat(info, os.fstat(stream.fileno())):
                 raise ValidationError("EXECUTION_INPUT_INVALID", "Input changed before it was read")
-            data = stream.read(MAX_BYTES + 1)
+            data = stream.read()
     except OSError:
         raise ValidationError("EXECUTION_INPUT_INVALID", "Could not read the local input file") from None
-    if len(data) > MAX_BYTES:
-        raise ValidationError("EXECUTION_INPUT_INVALID", "Input exceeds the 512 KiB checkpoint limit")
     if hashlib.sha256(data).hexdigest() != digest:
         raise ValidationError("EXECUTION_INPUT_MISMATCH", "Local input digest does not match the checkpoint")
     return data
@@ -80,7 +77,7 @@ def _recover(row: tuple | None, binding: str, operation_id: str, digest: str) ->
     size, newlines = result["size_bytes"], result["newline_count"]
     if result["sha256"] != digest or type(size) is not int or type(newlines) is not int:
         raise _uncertain()
-    if not 0 <= newlines <= size <= MAX_BYTES:
+    if not 0 <= newlines <= size:
         raise _uncertain()
     return _outcome(operation_id, result, replayed=True)
 

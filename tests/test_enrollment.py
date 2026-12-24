@@ -289,3 +289,32 @@ def test_cli_enrollment_files_and_worker_token_flow(tmp_path, capfd):
         assert S_IMODE(home.stat().st_mode) == S_IMODE(identity.stat().st_mode) == 0o700
         for path in (invite_path, worker_path, identity / "device.token", identity / "identity.json"):
             assert S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_private_file_replacement_waits_for_a_reader(tmp_path):
+    """On Windows a reader that has the file open makes one replace attempt fail. The write must still land."""
+    from threading import Event
+
+    from swarmarium.enrollment_cli import make_private_directory, open_new_private_file, replace_private_file
+
+    make_private_directory(tmp_path / "state")
+    path = tmp_path / "state" / "journal.json"
+    with open_new_private_file(path) as stream:
+        stream.write(b"old")
+    opened, done = Event(), Event()
+
+    def reader():
+        with path.open("rb"):
+            opened.set()
+            done.wait(0.15)
+
+    thread = Thread(target=reader)
+    thread.start()
+    opened.wait(5)
+    try:
+        replace_private_file(path, b"new")
+    finally:
+        done.set()
+        thread.join()
+    assert path.read_bytes() == b"new"
+    assert [p.name for p in path.parent.iterdir()] == ["journal.json"]

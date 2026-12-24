@@ -1,6 +1,6 @@
 # Third-party components
 
-Swarmarium 0.3.0 uses the Python standard library for the base CLI and SQLite path. The [package metadata](pyproject.toml) lists the build system and optional dependencies. The source ZIP and project wheel exclude dependency packages, interpreters, browsers and database engines. Third-party components retain their own terms.
+Swarmarium 0.4.0 uses the Python standard library for the base CLI and SQLite path. The [package metadata](pyproject.toml) lists the build system and optional dependencies. The source ZIP and project wheel exclude dependency packages, interpreters, browsers and database engines. Third-party components retain their own terms.
 
 | Use | Installed separately |
 | --- | --- |

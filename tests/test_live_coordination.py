@@ -184,7 +184,7 @@ def test_notification_budget_and_escalation_across_paths(live):
     hint = wake.cycle(r.root, mcp_client=r.client)
     assert hint["urgency"] == "informational" and hint["unread"] == 1
     priority(r, "high")
-    assert r.run() == "budget_or_cooldown"
+    assert r.run() == "cooldown"
     r.p.clock.advance(31000)
     assert r.run() == "steered"
     assert [a["path"] for a in r.entries()] == ["mcp", "steer"]
@@ -192,8 +192,8 @@ def test_notification_budget_and_escalation_across_paths(live):
     r.p.clock.advance(31000)
     assert wake.cycle(r.root, mcp_client=r.client) == "idle"
     priority(r, "critical")
-    assert wake.cycle(r.root, mcp_client=r.client) == "budget_or_cooldown"
-    assert r.run() == "budget_or_cooldown"
+    assert wake.cycle(r.root, mcp_client=r.client) == "lifetime_cap"
+    assert r.run() == "lifetime_cap"
     assert r.d.bumps == 1 and not r.d.calls
 
 
@@ -392,7 +392,7 @@ def test_passive_urgent_allows_exactly_one_active_bump(live, level):
     r.update(max_hints=3)
     priority(r, level)
     assert wake.cycle(r.root, mcp_client=r.client)["urgency"] == level
-    assert r.run() == "budget_or_cooldown" and not r.d.checked
+    assert r.run() == "cooldown" and not r.d.checked
     r.p.clock.advance(31000)
     r.d.state = "idle"
     assert r.run() == "idle" and not r.d.calls
@@ -424,7 +424,7 @@ def test_passive_offer_cannot_bypass_receipts_grants_or_owner(live, stop):
     else:
         if stop in ("OBSERVED", "ACKNOWLEDGED"):
             r.client.record_receipt(r.mid, stop)
-        assert r.run() == ("budget_or_cooldown" if stop == "budget" else "idle")
+        assert r.run() == ("lifetime_cap" if stop == "budget" else "idle")
     assert not r.d.checked and not r.d.calls and not r.d.bumps
 
 
@@ -482,7 +482,7 @@ def test_cancelled_batch_reselects_only_current_messages(live, monkeypatch):
     r.p.clock.advance(31000)
     r.d.activity = "completed"
     assert r.run() == "activity_seen"
-    assert r.run() == "budget_or_cooldown"
+    assert r.run() == "lifetime_cap"
 
 
 def test_interrupted_cancellation_is_never_inferred_on_reopen(live, monkeypatch):

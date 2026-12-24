@@ -1,6 +1,6 @@
 # Feedback and maintenance
 
-Tim is the sole maintainer of this preview. Please use [issues](https://github.com/tim-osterhus/swarmarium/issues) for safe bug reports, usability feedback and suggestions. See the [feedback template](docs/feedback.md). Outside pull requests and patches are closed. There is no contributor agreement to sign.
+This preview has a single maintainer. Please use [issues](https://github.com/tim-osterhus/swarmarium/issues) for safe bug reports, usability feedback and suggestions. See the [feedback template](docs/feedback.md). Outside pull requests and patches are closed. There is no contributor agreement to sign.
 
 Keep security reports private. Follow [SECURITY.md](SECURITY.md).
 
