@@ -6,6 +6,26 @@ Keep security reports private. Follow [SECURITY.md](SECURITY.md).
 
 ## Local checks
 
-From a Git checkout with Python 3.11+ and an isolated environment, install `python -m pip install ".[dev,peer,mcp,activation,personal,owner]"`. Run `python -m pytest -q`. Repository hygiene checks require Git history and a clean tree. A source ZIP works for the walkthrough.
+From the root of a Git checkout or the unpacked source ZIP with Python 3.11 or later:
 
-For SQLite-only testing set `SWARMARIUM_TEST_STDB=0` and leave `SWARMARIUM_TEST_PG_DSN` unset. Live backend checks require dedicated disposable infrastructure. Never run them against a shared project. See [optional module setup](spacetime/README.md).
+```text
+python -B -m unittest discover -s tests
+```
+
+The tests need no installation, account or model. They use scripted models and stand-ins for the agents' programs, and disposable folders on `127.0.0.1`. The full run can take ten minutes or more.
+
+Some tests are skipped when something is missing:
+
+- The isolated harness needs Windows and Node.js.
+- The tests of the MCP server need the `mcp` package. Install the `creator` extra in a virtual environment with `python -m pip install ".[creator]"`.
+- The tests that build and install the package need Git, pip and the setuptools version that `pyproject.toml` names.
+
+Python examples in several guides run as part of the tests. Run the tests after you edit those guides too.
+
+To build the wheel, source archive and checksums from the current commit, without downloading or publishing anything:
+
+```text
+python -IB tools/package.py --out FOLDER
+```
+
+This needs a Git checkout. In an unpacked source ZIP, add `--worktree`.

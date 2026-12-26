@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="Swarmarium gives orders to the coding agents you already use. One does the work, another reviews it, and you get the approved bytes.">
+<title>Swarmarium 0.5.0 Developer Preview</title>
+<link rel="icon" href="whorl.svg">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to the content</a>
+<header class="bar">
+<a class="brand" href="index.html" aria-current="page"><img src="whorl.svg" alt="" width="34" height="34">Swarmarium</a>
+<nav aria-label="Guides">
+<a href="quickstart.html">Quickstart</a>
+<a href="upgrade.html">Moving from 0.4.0</a>
+<a href="capabilities.html">What it can do</a>
+<a href="https://github.com/tim-osterhus/swarmarium">GitHub</a>
+</nav>
+</header>
+<main id="main">
+<section class="hero">
+<h1>One agent does the work. Another checks it.</h1>
+<p>Swarmarium gives your orders to Codex, Claude Code or T3 Code on your computer, has a second agent review each result, and hands you exactly what was approved.</p>
+<p class="ways"><a class="go" href="quickstart.html">Install and place a first order</a> <a href="https://github.com/tim-osterhus/swarmarium/releases/tag/v0.5.0">See the 0.5.0 release</a></p>
+<p class="stage">0.5.0 is a Developer Preview. Start with a folder under version control and without secrets.</p>
+</section>
+
+<section class="passage" aria-labelledby="passage">
+<h2 id="passage">What you get is what was reviewed</h2>
+<p>Every result has a fingerprint, its SHA-256. The approval names that fingerprint, and the saved file must match it.</p>
+<ol class="course">
+<li><h3>You order</h3><p>Fix the rounding error in the invoice total and add a test.</p></li>
+<li><h3>Codex works</h3><p>Rounding now happens once, on the invoice total.</p><p class="print"><span>Fingerprint</span> <code>489222de</code></p></li>
+<li><h3>Claude Code reviews</h3><p>Approved.</p><p class="print"><span>Fingerprint</span> <code>489222de</code></p></li>
+<li><h3>You save it</h3><p>rounding.md</p><p class="print"><span>Fingerprint</span> <code>489222de</code></p></li>
+</ol>
+<p class="aside">An invented example, with the start of that sentence's real fingerprint.</p>
+</section>
+
+<section class="plain" aria-labelledby="get">
+<h2 id="get">Get 0.5.0</h2>
+<p>You need Python 3.11 or later and at least one of Codex, Claude Code or T3 Code, signed in. One wheel serves Windows, Mac and Linux, and the base package needs no other packages.</p>
+<ul class="files">
+<li><a href="https://github.com/tim-osterhus/swarmarium/releases/download/v0.5.0/swarmarium-0.5.0-py3-none-any.whl">swarmarium-0.5.0-py3-none-any.whl</a><span>The program. Most people need only this and the checksums</span></li>
+<li><a href="https://github.com/tim-osterhus/swarmarium/releases/download/v0.5.0/SHA256SUMS">SHA256SUMS</a><span>The checksums, to verify a download before you install it</span></li>
+<li><a href="https://github.com/tim-osterhus/swarmarium/releases/download/v0.5.0/swarmarium-0.5.0.tar.gz">swarmarium-0.5.0.tar.gz</a><span>The source of the package alone</span></li>
+<li><a href="https://github.com/tim-osterhus/swarmarium/releases/download/v0.5.0/swarmarium-0.5.0-source.zip">swarmarium-0.5.0-source.zip</a><span>The source tree, with the guides and tests</span></li>
+</ul>
+<p>The quickstart shows how to <a href="quickstart.html#1-install">download, verify and install it</a> in an environment of its own.</p>
+</section>
+
+<section class="plain" aria-labelledby="expect">
+<h2 id="expect">What to expect</h2>
+<dl>
+<div><dt>Unclear work is never resent by itself</dt><dd>If a run may have happened, the order waits until its answer is found or you decide.</dd></div>
+<div><dt>Your agents stay as they are</dt><dd>They keep their own models, settings, tools and rights. Each order uses your plan with the provider of the worker and of the reviewer.</dd></div>
+<div><dt>Records stay with you</dt><dd>Swarmarium has no hosted service. Your agents' providers still see the orders, attached files and results.</dd></div>
+<div><dt>A review is an opinion</dt><dd>It comes from a model, and it does not undo changes in your files. Read the result before you rely on it.</dd></div>
+</dl>
+</section>
+
+<section class="plain" aria-labelledby="scope">
+<h2 id="scope">What this release is</h2>
+<p>A command line program for one computer. It has no dashboard, and it does not include the workspace that linking a second computer needs.</p>
+<p>Most testing was on Windows. The Mac has had limited testing, and Linux is not yet qualified. See <a href="capabilities.html">what it can and cannot do</a> and <a href="capabilities.html#what-we-tested">what we tested</a>.</p>
+</section>
+
+<section class="plain" aria-labelledby="from">
+<h2 id="from">Already on 0.4.0?</h2>
+<p>0.5.0 is a new system with the same package name and command. There is no migration, and some 0.4.0 features are not in it. Install it in its own virtual environment, give it a new records folder and keep 0.4.0 as it is.</p>
+<p><a href="upgrade.html">Run both side by side</a>, <a href="capabilities.html#not-in-050">see what is missing</a> or <a href="upgrade.html#go-back">go back to 0.4.0</a>.</p>
+</section>
+</main>
+<footer class="foot">
+<p>Swarmarium 0.5.0 Developer Preview. <a href="https://github.com/tim-osterhus/swarmarium/blob/v0.5.0/LICENSE">AGPL-3.0-only</a>.</p>
+<ul>
+<li><a href="https://github.com/tim-osterhus/swarmarium/releases/tag/v0.5.0">Release</a></li>
+<li><a href="https://github.com/tim-osterhus/swarmarium/tree/v0.5.0">Source</a></li>
+<li><a href="https://github.com/tim-osterhus/swarmarium/issues">Issues</a></li>
+</ul>
+</footer>
+</body>
+</html>

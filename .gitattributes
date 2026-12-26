@@ -1,0 +1,2 @@
+# Keep text files as LF in every checkout, whatever core.autocrlf says.
+* text=auto eol=lf

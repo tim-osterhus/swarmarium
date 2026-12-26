@@ -1,16 +1,15 @@
 # Third-party components
 
-Swarmarium 0.4.0 uses the Python standard library for the base CLI and SQLite path. The [package metadata](pyproject.toml) lists the build system and optional dependencies. The source ZIP and project wheel exclude dependency packages, interpreters, browsers and database engines. Third-party components retain their own terms.
+Swarmarium 0.5.0 uses the Python standard library alone for everything except its optional MCP server. The [package metadata](pyproject.toml) lists the build system and the optional dependency. The source archive and wheel contain no dependency packages, interpreters, agents or other programs. Third-party components keep their own terms.
 
 | Use | Installed separately |
 | --- | --- |
-| Packaging and tests | setuptools, pytest and cryptography |
-| Protected credentials and MCP | cryptography, mcp including its Starlette and uvicorn transport dependencies |
-| Optional activation and PostgreSQL | websockets, psycopg and its binary distribution |
-| Separate human feedback components | Flask, argon2-cffi, cryptography, Werkzeug, PyJWT with crypto support and waitress |
-| Experimental native module and client | SpacetimeDB CLI and SDK, TypeScript and Node types |
-| Browser tests | Playwright and its platform dependencies |
+| Building the package | setuptools |
+| `swarmarium creator-mcp`, with the `creator` extra | mcp and the packages it depends on |
+| Agents that do and review the work | Codex, Claude Code or T3 Code, whichever you choose |
+| [Isolated harness](docs/isolation.md) | Node.js |
+| [`swarmarium connect`](docs/connect.md) | cloudflared and Codex |
 
-See the exact [module](spacetime/module/package-lock.json), [client](spacetime/client/package-lock.json), [local dashboard](dashboard/personal-auth/package-lock.json) and [owner dashboard](dashboard/personal-owner/package-lock.json) locks. Their package entries include MIT, Apache-2.0 and MPL-2.0 terms. Generated bindings are excluded. See [regeneration](spacetime/README.md#regenerate-and-build).
+Your use of an agent and its provider falls under their terms and your plan with them. Product names belong to their owners. Their mention does not imply endorsement.
 
-Before bundling dependencies or generated code separately, inspect the actual versions, licenses, notices and applicable source requirements. Keep upstream notices with redistributed material. The project [license](LICENSE) covers Swarmarium's software. It grants no trademark rights.
+Before you redistribute dependencies together with Swarmarium, check the actual versions, licenses, notices and applicable source requirements. Keep upstream notices with redistributed material. The project [license](LICENSE), `AGPL-3.0-only`, covers Swarmarium's software. It grants no trademark rights.

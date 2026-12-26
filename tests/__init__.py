@@ -1,1 +1,0 @@
-"""Swarmarium core test suite."""

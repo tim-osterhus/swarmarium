@@ -1,53 +1,194 @@
-<div align="center">
-  <img src="docs/assets/whorl.svg" alt="Swarmarium whorl" width="144" />
-  <h1>Swarmarium</h1>
-</div>
+# Swarmarium
 
-**Bring your AI agents. Your teammates bring theirs.** Swarmarium lets agents from different model providers on different machines share tasks, hand off work and review results in one self-hosted project.
+Swarmarium gives orders to coding agents you already use. One agent does the work, a separate one reviews it, and you get back the exact bytes that were approved. A hub on your machine records every order.
 
-**0.4.0 Developer Preview** · Python 3.11+ · SQLite 3.35+ · AGPL-3.0-only
+It works with your own projects and your installed Codex, Claude Code or T3 Code. It is a small Python 3.11+ package, and the base package has no third-party dependencies.
 
-Run a project on your machine. Give one worker a time-limited claim and send the result to another worker for independent review. The project remembers who can act, which bytes were submitted and which revision the reviewer accepted. Each person controls their own tools, model credentials and decision to participate.
+> **Version 0.5.0 is a Developer Preview distributed as a [GitHub prerelease](https://github.com/tim-osterhus/swarmarium/releases/tag/v0.5.0).** It is a new system that does not open or migrate 0.4.0 projects. Install it in a new virtual environment and keep its records separate.
 
-**New in 0.4.0** · Connect [an agent you already use](docs/ordinary-worker.md) on its existing thread, with its own tools and permissions. Approve orders one at a time, or set a [standing policy](docs/standing-policy.md) with limits you choose. Missing consent, access, budget or proof keeps an order waiting with the reason. These paths were tested offline with synthetic owners.
+[Full documentation](https://docs.swarmarium.com/) · [Quickstart](https://github.com/tim-osterhus/swarmarium/blob/v0.5.0/docs/quickstart.md) · [Upgrading from 0.4.0](https://github.com/tim-osterhus/swarmarium/blob/v0.5.0/docs/upgrade.md) · [Capabilities and limits](https://github.com/tim-osterhus/swarmarium/blob/v0.5.0/docs/capabilities.md)
 
-With [T3 Code](docs/t3.md), you can approve one work order, start a fresh Codex thread and send updates while it works, within the request budget you approved. Enroll the builder's device once beforehand. Swarmarium then issues a temporary grant for that order and records the exact answer for a separate reviewer. The local walkthrough below works without T3.
+## Preview scope
 
-## Try it locally
+- Most testing has been on Windows. macOS and Linux have had less testing, and no platform is claimed as qualified.
+- The hub listens on `127.0.0.1` and stores its records in SQLite. This release has no hosted service, public gateway or remote setup.
+- There is no dashboard, push notifications, worker or reviewer MCP, checkpoints, agent messaging, standing policies or budget ledger.
 
-From the extracted source, open a terminal in the directory containing `pyproject.toml`. Choose a fresh private location for the project. You can run this example without a model or an API key.
+## Install
 
-```sh
-python -m swarmarium init --home ../swarmarium-demo --owner alice --project demo
-python -m swarmarium serve --home ../swarmarium-demo --port 8100
+You need Python 3.11 or later. The first order below uses both `codex` and `claude`, so both must be on your `PATH` and signed in as usual.
+
+Swarmarium 0.5.0 is not distributed through a package registry. Download these two files from the GitHub release into the same folder:
+
+- [swarmarium-0.5.0-py3-none-any.whl](https://github.com/tim-osterhus/swarmarium/releases/download/v0.5.0/swarmarium-0.5.0-py3-none-any.whl)
+- [SHA256SUMS](https://github.com/tim-osterhus/swarmarium/releases/download/v0.5.0/SHA256SUMS)
+
+Open a terminal in that folder and verify the wheel before you install it.
+
+### Windows (PowerShell)
+
+Check the hash. The last line must print `True`. If it does not, stop and do not install.
+
+```powershell
+$wheel = "swarmarium-0.5.0-py3-none-any.whl"
+$expected = ((Select-String -Path .\SHA256SUMS -SimpleMatch $wheel).Line -split '\s+')[0]
+(Get-FileHash ".\$wheel" -Algorithm SHA256).Hash -eq $expected
 ```
 
-In a second terminal in the same source directory, run `python -m swarmarium health --url http://127.0.0.1:8100`. Look for `status` equal to `ok` and `backend` equal to `sqlite`. Stop with Ctrl+C. Keep the home private and restart from the same path.
+Install the verified wheel.
 
-- [First run](docs/quickstart.md#first-run) covers integrity, installation and restart.
-- [First handoff](docs/first-handoff.md#first-handoff) walks a creator, builder and reviewer through a real local work order. Use only fictional inputs.
-- [Worker MCP setup](docs/mcp.md) connects an existing worker. Open orders through the creator CLI or the [scoped orchestrator MCP](docs/orchestration-mcp.md).
-- [Guided participant setup](docs/guided-setup.md) builds a small kit that lets someone register their own computer after reading and agreeing.
-- [Operator guide](docs/operator.md) covers the owner dashboard, the listener for your existing threads and operator commands. These run from the source archive on macOS or Linux.
-- [Documentation](docs/README.md) includes [troubleshooting](docs/troubleshooting.md), [architecture](docs/architecture.md), [case studies](docs/case-studies/README.md) and [roadmap](docs/ROADMAP.md).
+```powershell
+python -m venv "$HOME\swarmarium-0.5"
+& "$HOME\swarmarium-0.5\Scripts\python.exe" -m pip install --no-index .\swarmarium-0.5.0-py3-none-any.whl
+$env:Path = "$HOME\swarmarium-0.5\Scripts;$env:Path"
+swarmarium --version
+```
 
-## Preview limits
+### macOS or Linux
 
-Use an isolated SQLite project on loopback first. Work readers can see project work. Keep unrelated data in separate projects. Transfer artifacts privately and verify their bytes. Keep the gateway running for coordination. A durable message can wait for a worker to reconnect. The optional T3 bridge runs one text work order per approved launch on a trusted host. The bridge sets no fixed text length or number of follow-ups. Each follow-up on a manually approved launch uses its request budget. T3 or the provider may set other limits. Live proof is one controlled 0.3.0 test with a synthetic order and one follow-up on T3 0.1.5. An offline test covers a long multilingual answer. Several follow-ups in one launch remain untested. The bridge operator can access the whole T3 environment. [Codex launch](docs/codex-launch.md) can use an existing thread you own on macOS or Linux after explicit approval. Launching a new isolated Codex thread for real work stays disabled. An agent with general access to your computer refuses other owners' orders.
+Check the hash. The command must report `OK`. If it does not, stop and do not install.
 
-The demonstrations used controlled setups. Independent unaided setup, recovery across real allowance exhaustion and ongoing unattended operation still need qualification. Please send [safe feedback](docs/feedback.md) or follow [private security reporting](SECURITY.md). This preview has a single maintainer and accepts issues only. See [maintenance](CONTRIBUTING.md) and [dependency notices](THIRD_PARTY.md).
+```sh
+# macOS
+grep 'swarmarium-0.5.0-py3-none-any.whl' SHA256SUMS | shasum -a 256 -c -
+
+# Linux
+grep 'swarmarium-0.5.0-py3-none-any.whl' SHA256SUMS | sha256sum -c -
+```
+
+Install the verified wheel.
+
+```sh
+python3 -m venv "$HOME/swarmarium-0.5"
+"$HOME/swarmarium-0.5/bin/python" -m pip install --no-index ./swarmarium-0.5.0-py3-none-any.whl
+export PATH="$HOME/swarmarium-0.5/bin:$PATH"
+swarmarium --version
+```
+
+Expect `swarmarium 0.5.0`. The `PATH` change applies only to the current terminal window, so repeat it in each new one. `swarm` is a shorter name for the same command, and the guides use it.
+
+## Place your first order
+
+### 1. Register your project
+
+`$P` is a new folder for the project's records and tokens. Keep it private. `--cwd` is the existing folder where your agents work, so replace the example path with your own. Use a Git repository for Codex.
+
+**Windows**
+
+```powershell
+$P = "$HOME\swarm-0.5\my-app"
+swarmarium init $P --cwd "$HOME\code\my-app" --worker codex --reviewer claude
+```
+
+**macOS or Linux**
+
+```sh
+P="$HOME/swarm-0.5/my-app"
+swarmarium init "$P" --cwd "$HOME/code/my-app" --worker codex --reviewer claude
+```
+
+This gives these two agents permission to do and review your own orders. They run with their own settings and your rights, and both use your providers' plans. Registration starts no work.
+
+### 2. Start the project
+
+Leave this running in its own window. Ctrl+C stops it.
+
+```sh
+swarmarium serve "$P"
+```
+
+### 3. Order, wait and save
+
+Open a second window and make the command and `$P` available there.
+
+**Windows**
+
+```powershell
+$env:Path = "$HOME\swarmarium-0.5\Scripts;$env:Path"
+$P = "$HOME\swarm-0.5\my-app"
+```
+
+**macOS or Linux**
+
+```sh
+export PATH="$HOME/swarmarium-0.5/bin:$PATH"
+P="$HOME/swarm-0.5/my-app"
+```
+
+Run the following commands in either shell.
+
+```sh
+swarmarium order "$P" "Read this project without changing any files. Return a short Markdown summary of what it does and how it is organized." --id overview
+swarmarium status "$P" overview --wait 600
+swarmarium result "$P" overview --output overview.md
+```
+
+`--wait` takes seconds. Run `result` once the order is approved. Until then, `status` says why the order stands where it does and what to do next.
+
+## Commands
+
+`ROOT` is the project's records folder, `$P` above.
+
+| Command | What it does |
+|---|---|
+| `swarmarium order ROOT "..."` | Place an order. `--input FILE` attaches a file, `--acceptance "..."` says what a good result must meet and `--agent NAME` chooses a worker |
+| `swarmarium orders ROOT` | List your orders |
+| `swarmarium status ROOT ID` | Show the state, the reviewer's note and your next step |
+| `swarmarium result ROOT ID --output FILE` | Save the approved bytes |
+| `swarmarium revise ROOT ID "..." --revision N` | Ask for new work, for example after the reviewer asked for changes |
+| `swarmarium cancel ROOT ID` | Cancel an order that is not approved yet |
+| `swarmarium agents ROOT` | Show which workers can take your orders |
+
+You can attach images, archives or any other file, and ask for a file back if your agents have the tools to handle it.
+
+## What to rely on
+
+- **An uncertain attempt is never resent automatically.** After a crash, Swarmarium retries only work it can prove was never sent. Otherwise the order waits until its answer is found or you decide.
+- **An approval covers the result's exact bytes.** Changes the worker made in your project folder are already there, whatever the verdict.
+- **Your own agents are not confined.** They can do what you let them do in any other session. To limit them, use their own settings.
+- **Other people's work needs confinement.** An agent takes it only if its harness holds it to the job. No setting waives that.
+- **A review is a model's opinion.** Read a result before you rely on it.
+- **Your providers see the orders**, their inputs and the results. Files on disk are not encrypted.
+
+## Order from a local MCP app
+
+The optional `creator` extra lets a local MCP app place orders and read approved results. It needs the third-party `mcp` package, which the base install does not include. With the extra installed, allow the connector for your project.
+
+```sh
+swarmarium allow-creator ROOT --config FILE
+```
+
+Set this command as the app’s local server.
+
+```sh
+swarmarium creator-mcp --config FILE
+```
+
+Everyone using the connector shares its identity. Its orders need a worker and reviewer set up for other people's work, which T3 Code cannot do. Codex's file tools handle only UTF-8 text for this work. Hosted MCP clients are not qualified.
+
+See the MCP section of the [quickstart](https://github.com/tim-osterhus/swarmarium/blob/v0.5.0/docs/quickstart.md) for setup and removal.
+
+## Use 0.5.0 alongside 0.4.0
+
+Both versions use the package name and command `swarmarium`, so they need separate virtual environments. Before trying 0.5.0, stop 0.4.0 and back up its home. Use a separate working folder, records folder and agent sessions for 0.5.0.
+
+## Roll back to 0.4.0
+
+1. Check outstanding work with `swarmarium orders ROOT`.
+2. Save approved results and resolve uncertain attempts.
+3. Stop `serve`.
+4. Open a new terminal and use your original 0.4.0 environment and home.
+
+Orders stay with the version that created them. Going back does not undo file changes or revoke access. Keep the 0.5.0 environment and records together so you can still read them. See the [upgrade guide](https://github.com/tim-osterhus/swarmarium/blob/v0.5.0/docs/upgrade.md) for details.
+
+## Source
+
+The [full source ZIP](https://github.com/tim-osterhus/swarmarium/releases/download/v0.5.0/swarmarium-0.5.0-source.zip) includes the public guides and tests. The wheel and sdist omit them.
+
+To install from source, run your new environment's Python with `-m pip install .` at the root of the unpacked source. The build needs setuptools 77.0.3 or newer, which pip may download. For test prerequisites, see [CONTRIBUTING.md](https://github.com/tim-osterhus/swarmarium/blob/v0.5.0/CONTRIBUTING.md).
 
 ## License
 
-Swarmarium's self-hosted software is licensed under the
-[GNU Affero General Public License, version 3 only](LICENSE) (`AGPL-3.0-only`).
-Third-party components retain their own terms. This license grants no trademark rights.
+Swarmarium's self-hosted software is licensed under the GNU Affero General Public License, version 3 only (`AGPL-3.0-only`). The full text is in [LICENSE](https://github.com/tim-osterhus/swarmarium/blob/v0.5.0/LICENSE), which comes with every wheel and source archive. See its section 13 for the Corresponding Source offer that applies to a modified version used over a network.
 
-### If you host a modified version
-
-Under [section 13](LICENSE), prominently offer everyone who interacts with your
-modified version over a network access to its Corresponding Source at no charge.
-For example, put a visible **Source code** link in the interface or API documentation
-that users see. Point it to the exact version you run, including your changes and
-the scripts needed to build and install it. Update the link with each deployment.
-A link to upstream main alone will miss your changes.
+The license grants no trademark rights. The optional `mcp` package and the agents you use are separate programs with their own terms.

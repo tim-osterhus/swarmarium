@@ -1,732 +1,425 @@
-"""Actual SQLite and T3 message bridge with a deterministic outside server."""
+"""The T3 adapter against a stand-in for the `t3` command. T3 itself is never contacted."""
 
-import hashlib
 import json
+import os
+import sys
+import tempfile
+import threading
 import time
-from types import SimpleNamespace
-from typing import ClassVar
-
-import pytest
-
-from swarmarium import budgets
-from swarmarium import orchestration as auth
-from swarmarium.models import AuthenticationError, ConflictError, NotFoundError
-from swarmarium.store import SqliteStore
-from swarmarium.t3 import (
-    MODE,
-    MODEL,
-    PROFILE,
-    T3,
-    Hold,
-    NotDelivered,
-    Operator,
-    selection,
-)
-from tests.test_enrollment import invite, pair
-from tests.test_orchestration import creator
-
-
-class Sim:
-    schemas: ClassVar[dict] = {
-        "t3_thread_launch": {
-            "properties": dict.fromkeys(["modelSelection", "projectId", "title", "clientRequestId"])
-        },
-        "t3_thread_send": {"properties": dict.fromkeys(["threadId", "message", "mode", "clientRequestId"])},
-        "t3_thread_interrupt": {"properties": dict.fromkeys(["threadId", "runId", "clientRequestId"])},
-    }
-
-    def __init__(self, folder):
-        self.folder, self.title = folder, None
-        self.runs, self.items, self.calls = [], [], []
-        self.pending, self.fault, self.effort = 0, "", "medium"
-
-    def call(self, name, **data):
-        self.calls.append((name, data))
-        if name == "t3_environment_read":
-            return {"environmentId": "env", "serverVersion": "0.1.5"}
-        if name == "t3_project_read":
-            return {"id": "scratch", "workspaceRoot": str(self.folder), "deletedAt": None, "scripts": []}
-        if name == "t3_thread_list":
-            rows = [{"threadId": "pilot"}] if self.title else []
-            return {
-                "projectId": "scratch",
-                "currentThreadId": None,
-                "nextCursor": None,
-                "total": len(rows),
-                "threads": rows,
-            }
-        if name == "orchestrator_capabilities":
-            return {
-                "runtimeMode": MODE,
-                "parentThreadId": None,
-                "providers": [
-                    {
-                        "providerInstanceId": "codex",
-                        "driverKind": "codex",
-                        "constraints": [],
-                        "models": [
-                            {"id": MODEL, "options": [{"id": "reasoningEffort", "values": [self.effort]}]}
-                        ],
-                    }
-                ],
-            }
-        if name == "t3_thread_launch":
-            assert not self.title and "message" not in data and data["modelSelection"] == selection()
-            self.title = data["title"]
-            if self.fault == "creation":
-                raise TimeoutError
-            return {"threadId": "pilot", "projectId": "scratch", "runId": None, "status": None}
-        assert data["threadId"] == "pilot"
-        if name == "t3_thread_configure":
-            model = selection()
-            model["options"][0]["value"] = self.effort
-            return {
-                "threadId": "pilot",
-                "runtimeMode": MODE,
-                "interactionMode": "default",
-                "modelSelection": model,
-            }
-        last = self.runs[-1] if self.runs else {}
-        active = last.get("status") == "running"
-        if name == "t3_thread_read":
-            t = {
-                "threadId": "pilot",
-                "projectId": "scratch",
-                "title": self.title,
-                "model": MODEL,
-                "providerInstanceId": "codex",
-                "runtimeMode": MODE,
-                "interactionMode": "default",
-                "archived": False,
-                "parentThreadId": None,
-                "titleRegeneration": None,
-                "pendingRequestCount": self.pending,
-                "latestRunId": last.get("runId"),
-                "activeRunId": last["runId"] if active else None,
-                "status": last.get("status", "idle"),
-                "itemCount": len(self.items),
-                "runCount": len(self.runs),
-            }
-            return {"thread": t, "recentRuns": self.runs, "items": self.items, "hasMore": False}
-        if name == "t3_thread_wait":
-            (target,) = [x for x in self.runs if x["runId"] == data["runId"]]
-            return {
-                "threadId": "pilot",
-                "runId": data["runId"],
-                "status": target["status"],
-                "timedOut": False,
-            }
-        if name == "t3_thread_interrupt":
-            assert data["runId"] == last["runId"] and "stop" not in data
-            last["status"] = "interrupted"
-            return {"threadId": "pilot", "runId": data["runId"], "status": "interrupt_requested"}
-        assert name == "t3_thread_send" and data["mode"] == "auto" and not self.pending
-        if self.fault == "rejected":
-            self.fault = ""
-            last["status"] = "completed"
-            raise NotDelivered(last["runId"])
-        if self.fault == "unknown":
-            raise TimeoutError
-        if not active:
-            self.runs.append(
-                {
-                    "runId": f"run{len(self.runs) + 1}",
-                    "model": MODEL,
-                    "executedModel": MODEL,
-                    "providerInstanceId": "codex",
-                    "status": "running",
-                }
-            )
-        rid = self.runs[-1]["runId"]
-        mid = "message:mcp:tester:thread-send:" + data["clientRequestId"]
-        self.items.append(
-            {
-                "type": "user_message",
-                "sourceThreadId": "pilot",
-                "messageId": mid,
-                "textTruncated": False,
-                "text": data["message"],
-                "runId": rid,
-            }
-        )
-        if self.fault == "lost":
-            raise TimeoutError
-        return {
-            "threadId": "pilot",
-            "runId": rid,
-            "messageId": mid,
-            "delivery": "steered" if active else "started",
-        }
-
-
-@pytest.fixture
-def rig(tmp_path):
-    folder = tmp_path / "workspace"
-    folder.mkdir(mode=0o700)
-    sim = Sim(folder)
-    db = tmp_path / "state"
-    with SqliteStore(db) as store:
-        project = store.initialize_project("owner", "fictional")
-        creator(store)
-        creator_key = auth.issue_orchestrator(store, "creator", allow_launch=True)["token"]
-        device, worker, _ = pair(
-            store, invite(store, "builder", ("work:read", "work:claim", "work:submit"))
-        )
-        _, reviewer, _ = pair(store, invite(store, "reviewer", ("work:read", "work:review")))
-        store.publish_session(
-            worker,
-            "runner",
-            {
-                "harness": "codex",
-                "version": "1",
-                "os": "test",
-                "delivery": "pull",
-                "ram_mib": 1024,
-                "tools": [PROFILE],
-                "data": [],
-                "simulators": [],
-                "checks": [],
-            },
-        )
-        end = int(time.time() * 1000) + 600000
-        budgets.configure(store, "requests", 3)
-        budgets.device_action(
-            store,
-            device,
-            "offer",
-            {
-                "installation_id": project["installation_id"],
-                "models": [MODEL],
-                "agents": ["builder"],
-                "pool": "lab",
-                "reset_at_ms": end,
-                "expires_at_ms": end,
-                "parallel": 1,
-                "unit": "requests",
-                "capacity": 3,
-            },
-        )
-
-        def create(key):
-            return auth.scoped_call(
-                store,
-                creator_key,
-                "create_work_order",
-                {"title": "Example", "description": "Private " + key, "idempotency_key": key},
-            )["work_order_id"]
-
-        oid, other = create("order"), create("sibling")
-        lid = auth.scoped_call(
-            store,
-            creator_key,
-            "request_worker",
-            {
-                "work_order_id": oid,
-                "expected_version": 1,
-                "builder_id": "builder",
-                "model": MODEL,
-                "idempotency_key": "launch",
-            },
-        )["launch_id"]
-
-        def adapter(s):
-            return T3(s, sim, environment="env", project="scratch", account="included", workspace=folder)
-
-        t = adapter(store)
-        row = auth.inspect_launch(store, lid)
-        policy = t.binding(row) | {
-            "max_turns": 3,
-            "max_seconds": 180,
-            "min_ram_mb": 512,
-            "pool": "lab",
-            "unit": "requests",
-            "reset_at_ms": end,
-            "reviewer_actor_id": "reviewer",
-        }
-        auth.decide_launch(store, lid, row["digest"], approve=True, policy=policy)
-        yield SimpleNamespace(
-            t=t,
-            sim=sim,
-            lid=lid,
-            folder=folder,
-            store=store,
-            oid=oid,
-            other=other,
-            reviewer=reviewer,
-            start=lambda: t.start(lid, available_ram_mb=1024),
-            reopen=lambda: adapter(SqliteStore(db, init_schema=False)),
-            row=lambda: auth.inspect_launch(store, lid),
-        )
-
-
-def answer(r, op, **fields):
-    last = r.sim.runs[-1]
-    last["status"] = "completed"
-    r.sim.items.append(
-        {
-            "runId": last["runId"],
-            "type": "assistant_message",
-            "text": json.dumps(dict(op=op, **fields)),
-            "itemId": "result-" + last["runId"],
-            "sourceThreadId": "pilot",
-            "visibility": "local",
-            "status": "completed",
-            "textTruncated": False,
-        }
-    )
-
-
-def pickup(r):
-    answer(r, "pickup")
-    assert r.t.service(r.lid)["operation"] == "pickup"
-
-
-def test_worker_enrollment_and_updates(rig):
-    r = rig
-    assert r.start() == r.start() == "running"
-    token = r.t._token
-    assert r.row()["probed"] and r.row()["identified"]
-    with pytest.raises(NotFoundError):
-        auth.scoped_call(r.store, token, "get_work_order", {"work_order_id": r.other})
-    pickup(r)
-    payload = json.loads(r.sim.items[-1]["text"])
-    assert (
-        payload["assignment"]["work_order_id"] == r.oid and payload["execution"] == r.row()["execution_id"]
-    )
-    steer = r.t.message(r.lid, "update", "change")
-    assert steer["run"] == "run2" and steer["delivery"] == "steered"
-    assert r.t.message(r.lid, "update", "change") == steer
-    with pytest.raises(Hold):
-        r.t.message(r.lid, "update", "other")
-    with pytest.raises(Hold, match="message_budget"):
-        r.t.message(r.lid, "excess", "overflow")
-    answer(r, "submit", text="result")
-    assert r.t.service(r.lid)["operation"] == "submit"
-    assert r.row()["submission"]["artifact_sha256"] == hashlib.sha256(b"result").hexdigest()
-    with pytest.raises(AuthenticationError):
-        auth.scoped_call(r.store, token, "me", {})
-    r.sim.runs[-1]["status"] = "completed"
-    assert r.reopen().reconcile(r.lid) == r.t.reconcile(r.lid) == "closed"
-    assert r.row()["actual"] == 3 and len(r.sim.items) == 5
-    assert "Private sibling" not in str(r.sim.calls) and token not in str(r.sim.calls)
-    assert all(token.encode() not in f.read_bytes() for f in r.folder.iterdir())
-
-
-@pytest.mark.parametrize("fault", ["lost", "unknown", "creation"])
-def test_no_replay(rig, fault):
-    r = rig
-    r.sim.fault = fault
-    with pytest.raises(TimeoutError):
-        r.start()
-    assert r.start() == "held"
-    again = r.reopen()
-    if fault == "lost":
-        r.sim.runs[0]["status"] = "completed"
-        assert again.reconcile(r.lid) == "cancelled"
-        assert r.row()["actual"] == 1
-    elif fault == "unknown":
-        with pytest.raises(Hold, match="delivery_unknown"):
-            again.reconcile(r.lid)
-    else:
-        assert again.reconcile(r.lid) == "unconfirmed_creation"
-    assert len([1 for k, _ in r.sim.calls if k == "t3_thread_launch"]) == 1
-    assert len([1 for k, _ in r.sim.calls if k == "t3_thread_send"]) == int(fault != "creation")
-
-
-def test_genuine_rejection_only(rig):
-    r = rig
-    r.start()
-    pickup(r)
-    r.sim.fault = "rejected"
-    reply = r.t.message(r.lid, "update", "change")
-    assert reply["rejected"] != reply["request"] and reply["run"] == "run3"
-    assert r.t.message(r.lid, "update", "change") == reply
-    assert len(r.sim.items) == 4
-
-
-def test_refuse_pending_and_drift_then_cancel(rig):
-    r = rig
-    r.start()
-    token = r.t._token
-    pickup(r)
-    r.sim.pending = 1
-    with pytest.raises(Hold, match="pending"):
-        r.t.message(r.lid, "update", "change")
-    r.sim.pending = 0
-    r.sim.effort = "high"
-    with pytest.raises(Hold, match="configuration"):
-        r.t.message(r.lid, "update", "change")
-    r.sim.effort = "medium"
-    r.sim.pending = 1
-    assert r.t.cancel(r.lid) == "cancel_requested"
-    with pytest.raises(AuthenticationError):
-        auth.scoped_call(r.store, token, "pickup", {})
-    assert r.reopen().cancel(r.lid) == "cancelled"
-    assert r.row()["actual"] == 2
-    assert len([1 for k, _ in r.sim.calls if k == "t3_thread_interrupt"]) == 1
-
-
-def test_revoked_and_insufficient(rig):
-    r = rig
-    budgets.configure(r.store, "requests", 2)
-    with pytest.raises(ConflictError):
-        r.start()
-    assert r.sim.title is None
-    budgets.configure(r.store, "requests", 3)
-    r.start()
-    r.store.revoke_access(agent_id="builder")
-    assert r.t.reconcile(r.lid) == "cancel_requested"
-    assert r.t.reconcile(r.lid) == "cancelled"
-
-
-def test_only_specific_refusal():
-    c = object.__new__(Operator)
-    c.schemas = {"t3_thread_send": {}}
-    for text in [
-        "timeout",
-        "Unable to send to thread pilot: Target run r1 is completed and cannot be steered.",
-    ]:
-        c._rpc = lambda *_args, t=text: {"isError": True, "content": [{"text": t}]}
-        with pytest.raises(Hold) as e:
-            c.call("t3_thread_send", threadId="pilot")
-        assert isinstance(e.value, NotDelivered) == text.startswith("Unable")
-
-
-@pytest.mark.parametrize(
-    "change",
-    [
-        {"visibility": "inherited"},
-        {"status": "running"},
-        {"sourceThreadId": "different"},
-        {"textTruncated": True},
-        {"subagentId": "other"},
-        {"text": '{"op":"submit","text":"not ready"}'},
-        {"text": '{"op":"pickup","arg":"other"}'},
-    ],
-)
-def test_no_work_release_from_invalid_or_foreign_call(rig, change):
-    r = rig
-    r.start()
-    answer(r, "pickup")
-    r.sim.items[-1].update(change)
-    with pytest.raises(Hold):
-        r.t.service(r.lid)
-    assert not r.row().get("t3_pickup") and "Private order" not in str(r.sim.items)
-
-
-def test_unowned_steer_on_same_run_is_not_a_worker_call(rig):
-    rig.start()
-    pickup(rig)
-    rig.sim.items.append(rig.sim.items[-1] | {"messageId": "outsider"})
-    answer(rig, "submit", text="untrusted")
-    with pytest.raises(Hold, match="unexpected_sender"):
-        rig.t.service(rig.lid)
-    assert not rig.row().get("submission")
-
-
-def test_lost_steer_restart_no_resend(rig):
-    rig.start()
-    pickup(rig)
-    rig.sim.fault = "lost"
-    with pytest.raises(TimeoutError):
-        rig.t.message(rig.lid, "clarify", "units")
-    with pytest.raises(Hold):
-        rig.t.message(rig.lid, "clarify", "units")
-    rig.sim.runs[-1]["status"] = "completed"
-    assert rig.reopen().reconcile(rig.lid) == "cancelled"
-    assert rig.row()["actual"] == 3
-    assert len([n for n, _ in rig.sim.calls if n == "t3_thread_send"]) == 3
-
-
-def test_foreign_delivery_cannot_resolve_a_lost_reply(rig):
-    rig.sim.fault = "lost"
-    with pytest.raises(TimeoutError):
-        rig.start()
-    rig.sim.items[0]["text"] = "unrelated"
-    with pytest.raises(Hold, match="delivery_unknown"):
-        rig.reopen().reconcile(rig.lid)
-    assert rig.row()["state"] == "held"
-
-
-def test_no_assignment_on_duplicate_worker_keys(rig):
-    rig.start()
-    answer(rig, "pickup")
-    rig.sim.items[-1]["text"] = '{"op":"submit","op":"pickup"}'
-    with pytest.raises(ValueError):
-        rig.t.service(rig.lid)
-    assert not rig.row().get("t3_pickup")
-
-
-def test_no_assignment_on_expired_identity_or_routing_change(rig):
-    rig.start()
-    answer(rig, "pickup")
-    rig.store.revoke_access(agent_id="builder")
-    with pytest.raises((AuthenticationError, ConflictError)):
-        rig.t.service(rig.lid)
-    assert "Private order" not in str(rig.sim.items)
-    assert rig.t.reconcile(rig.lid) == "cancelled"
-
-
-def test_no_retry_when_refusal_does_not_match_run(rig):
-    rig.start()
-    pickup(rig)
-    original = rig.sim.call
-    count = []
-
-    def refuse(name, **args):
-        if name == "t3_thread_send":
-            count.append(1)
-            raise NotDelivered("other-run")
-        return original(name, **args)
-
-    rig.sim.call = refuse
-    with pytest.raises(Hold, match="unconfirmed"):
-        rig.t.message(rig.lid, "clarify", "units")
-    assert count == [1] and rig.row()["state"] == "held"
-
-
-def test_owner_pump_and_review_pin(rig, monkeypatch):
-    from swarmarium.t3_owner import drive
-
-    original = rig.sim.call
-
-    def outside(name, **args):
-        if name == "t3_thread_wait" and rig.sim.runs[-1]["status"] == "running":
-            if len(rig.sim.runs) == 1:
-                answer(rig, "pickup")
-            else:
-                answer(rig, "submit", text="proof")
-        return original(name, **args)
-
-    monkeypatch.setattr(rig.sim, "call", outside)
-    assert drive(rig.t, rig.lid, 1024) == "closed"
-    (sub,) = rig.store.get_work_order(rig.reviewer, rig.oid)["submissions"]
-    digest = hashlib.sha256(b"proof").hexdigest()
-    assert sub["revision"] == 1 and sub["artifact_sha256"] == digest
-    assert sub["test_evidence"]["text"] == "proof"
-    rig.store.review_work_order(
-        rig.reviewer,
-        rig.oid,
-        expected_version=3,
-        submission_revision=1,
-        artifact_sha256=digest,
-        verdict="APPROVE",
-        idempotency_key="verify",
-    )
-    assert rig.row()["actual"] == 2 and rig.t.reconcile(rig.lid) == "closed"
-
-
-def test_policy_can_request_owner_authorized_units(rig):
-    from swarmarium import launch_authority
-    from swarmarium.models import ValidationError
-
-    policy = rig.row()["policy"]
-    launch_authority._validate_policy(policy | {"profile": "native"})
-    launch_authority._validate_policy(policy | {"max_turns": 4})
-    with pytest.raises(ValidationError):
-        launch_authority._validate_policy(policy | {"max_turns": 0})
-
-
-def test_failed_preflight_spends_nothing(rig):
-    rig.sim.effort = "high"
-    with pytest.raises(Hold, match="model_unavailable"):
-        rig.start()
-    assert rig.row()["state"] == "approved" and not rig.sim.title
-    with rig.store._transaction() as c:
-        assert not c.execute("select * from budget_operations").fetchall()
-
-
-def test_revocation_before_assignment_releases_no_work(rig):
-    rig.start()
-    answer(rig, "pickup")
-    assert rig.t.cancel(rig.lid) == "cancelled"
-    with pytest.raises(Hold):
-        rig.t.service(rig.lid)
-    assert len(rig.sim.items) == 2 and not rig.row().get("submission")
-
-
-@pytest.mark.parametrize("window", ["before_wait", "after_wait", "receipt_at_deadline"])
-def test_owner_keeps_worker_during_pending_update(rig, monkeypatch, window):
-    from concurrent.futures import ThreadPoolExecutor
-    from threading import Event
-
-    from swarmarium import t3_owner
-
-    rig.start()
-    pickup(rig)
-    other = rig.reopen()
-    token = rig.t._token
-    original = rig.sim.call
-    in_flight, release = Event(), Event()
-    sleeps = []
-    future = None
-
-    def send():
-        nonlocal future
-        future = pool.submit(other.message, rig.lid, "follow-up", "hello")
-        assert in_flight.wait(10)
-
-    def outside(name, **data):
-        if name == "t3_thread_send":
-            result = original(name, **data)
-            in_flight.set()  # T3 saw the update, but the CLI hasn't committed its receipt.
-            assert release.wait(10)
-            return result
-        if name == "t3_thread_wait" and rig.sim.runs[-1]["status"] == "running":
-            if future is None:
-                send()
-            else:
-                assert future.done()
-                answer(rig, "submit", text="updated")
-        return original(name, **data)
-
-    def pause(seconds):
-        assert 0 < seconds <= 1
-        sleeps.append(seconds)
-        assert rig.t._token == token
-        if window != "receipt_at_deadline":
-            release.set()
-            assert future.result(10)["delivery"] == "steered"
-
-    previous_hold = auth.hold
-
-    def at_hold(*args, **kwargs):
-        assert window == "receipt_at_deadline"
-        release.set()
-        assert future.result(10)["delivery"] == "steered"
-        return previous_hold(*args, **kwargs)
-
-    monkeypatch.setattr(t3_owner, "time", SimpleNamespace(monotonic=lambda: sum(sleeps), sleep=pause))
-    monkeypatch.setattr(auth, "hold", at_hold)
-    monkeypatch.setattr(rig.sim, "call", outside)
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        try:
-            if window != "after_wait":
-                send()
-                assert rig.t.service(rig.lid) is None
-            assert t3_owner.drive(rig.t, rig.lid, 8192) == "closed"
-        finally:
-            release.set()
-    assert sleeps and len(rig.sim.runs) == 2
-    assert sum(name == "t3_thread_send" for name, _ in rig.sim.calls) == 3
-    assert rig.row()["actual"] == 3 and rig.row()["submission"]["revision"] == 1
-    assert rig.row()["submission"]["artifact_sha256"] == hashlib.sha256(b"updated").hexdigest()
-
-
-@pytest.mark.parametrize("limit", [30, 1.25])
-def test_unresolved_update_holds_without_retry_or_settlement(rig, monkeypatch, limit):
-    from swarmarium import t3_owner
-
-    rig.start()
-    pickup(rig)
-    token = rig.t._token
-    sleeps = []
-    monkeypatch.setattr(
-        t3_owner, "time", SimpleNamespace(monotonic=lambda: sum(sleeps), sleep=sleeps.append)
-    )
-    original = rig.sim.call
-
-    def lost(name, **data):
-        if name == "t3_thread_send":
-            count = len(rig.sim.calls)
-            if limit < 30:
-                start = rig.row()["expires_at_ms"] - int(limit * 1000)
-                monkeypatch.setattr(rig.store, "_now_ms", lambda: start + round(sum(sleeps) * 1000))
-            assert t3_owner.drive(rig.t, rig.lid, 8192) == "held"
-            assert len(rig.sim.calls) == count
-            raise TimeoutError
-        return original(name, **data)
-
-    monkeypatch.setattr(rig.sim, "call", lost)
-    with pytest.raises(TimeoutError):
-        rig.reopen().message(rig.lid, "follow-up", "hello")
-    assert sum(sleeps) == pytest.approx(limit)
-    assert rig.row()["state"] == "held" and rig.row()["uncertain"]
-    assert rig.t._token is None
-    with pytest.raises(AuthenticationError):
-        auth.scoped_call(rig.store, token, "me", {})
-    with pytest.raises(Hold, match="delivery_unknown"):
-        rig.reopen().reconcile(rig.lid)
-    assert len(rig.row()["t3_sends"]) == 3 and not rig.row().get("submission")
-    with rig.store._transaction() as conn:
-        assert conn.execute("SELECT actual FROM budget_operations").fetchall() == [(None,)]
-
-
-@pytest.mark.parametrize("window", ["before_read", "after_read", "before_commit", "same_run"])
-def test_superseded_answer_cannot_commit(rig, monkeypatch, window):
-    from copy import deepcopy
-
-    rig.start()
-    pickup(rig)
-    answer(rig, "submit", text="obsolete")
-    other = rig.reopen()
-    read, call = rig.sim.call, rig.t._call
-
-    def update():
-        assert other.message(rig.lid, "follow-up", "hello")["delivery"] == "started"
-
-    def interleaved_read(name, **args):
-        if name == "t3_thread_read":
-            monkeypatch.setattr(rig.sim, "call", read)
-            if window == "before_read":
-                update()
-            view = deepcopy(read(name, **args))
-            if window == "after_read":
-                update()
-            return view
-        return read(name, **args)
-
-    def interleaved_commit(name, **args):
-        if name == "submit_work_order" and window in ("before_commit", "same_run"):
-            monkeypatch.setattr(rig.t, "_call", call)
-            if window == "same_run":
-                # Model a stale terminal snapshot while the same run accepts a steer.
-                rig.sim.runs[-1]["status"] = "running"
-                assert other.message(rig.lid, "follow-up", "hello")["delivery"] == "steered"
-            else:
-                update()
-        return call(name, **args)
-
-    monkeypatch.setattr(rig.sim, "call", interleaved_read)
-    monkeypatch.setattr(rig.t, "_call", interleaved_commit)
-    assert rig.t.service(rig.lid) is None
-    assert rig.row()["state"] == "running" and not rig.row().get("submission")
-    assert not rig.store.list_pending_inbox(rig.reviewer)["messages"]
-    if window == "same_run":
-        rig.sim.runs[-1]["status"] = "completed"
-        with pytest.raises(Hold, match="no_worker_message"):
-            rig.t.service(rig.lid)
-    answer(rig, "submit", text="current")
-    rig.sim.items[-1]["itemId"] = "current-answer"
-    assert rig.t.service(rig.lid)["run"] == ("run2" if window == "same_run" else "run3")
-    assert rig.t.reconcile(rig.lid) == "closed"
-    assert rig.row()["submission"]["artifact_sha256"] == hashlib.sha256(b"current").hexdigest()
-
-
-def test_missing_executed_model_does_not_inherit_requested_model(rig):
-    rig.start()
-    answer(rig, "pickup")
-    del rig.sim.runs[0]["executedModel"]
-    with pytest.raises(Hold, match="run_changed"):
-        rig.t.service(rig.lid)
-    assert not rig.row().get("t3_pickup")
-
-def test_populated_owner_project_and_multilingual_text(rig,monkeypatch):
-    original=rig.sim.call
-    def call(name,**args):
-        assert name!="t3_thread_list"
-        result=original(name,**args)
-        if name=="t3_project_read":
-            result.update(scripts=["present"],trackedFolders=["existing"])
-        return result
-    monkeypatch.setattr(rig.sim,"call",call)
-    marker = rig.folder / "existing"
-    marker.write_text("unchanged")
-    rig.start()
-    pickup(rig)
-    answer(rig,"submit",text="fixture")
-    raw="A long answer.\n" + "新しい答え 🌱\n" * 2100
-    rig.sim.items[-1]["text"]=raw
-    assert rig.t.service(rig.lid)["operation"]=="submit"
-    assert rig.row()["submission"]["artifact_sha256"] == hashlib.sha256(raw.encode()).hexdigest()
-    assert marker.read_text()=="unchanged"
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from swarm import _t3
+from swarm._t3 import T3Error, T3NotSent, invoke, ready, recover
+
+PROJECT = "11111111-2222-3333-4444-555555555555"
+THREAD = "thread:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+# The form T3 gives the thread of a delegated task
+CHILD = ("thread:delegated-task:command%3Amcp%3Adelegate-task%3Aaaaaaaaa-bbbb-cccc-dddd-"
+         "eeeeeeeeeeee%3Atoolu_01AbCdEfGh")
+
+# Prints what world.json says, after noting how it was called.
+STUB = r'''
+import json, os, sys, time
+here = os.path.dirname(os.path.abspath(__file__))
+args = sys.argv[1:]
+verb = args[1]
+sent = sys.stdin.buffer.read() if args[-1] == "-" else None
+with open(os.path.join(here, "calls.jsonl"), "a", encoding="utf-8") as log:
+    log.write(json.dumps({"args": args, "cwd": os.getcwd(),
+                          "sent": None if sent is None else sent.decode("utf-8")}) + "\n")
+with open(os.path.join(here, "world.json"), encoding="utf-8") as file:
+    world = json.load(file)
+answer = world.get(verb, {})
+time.sleep(answer.get("sleep", 0))
+sys.stderr.write(answer.get("errors", ""))
+sys.stdout.buffer.write(answer.get("raw", json.dumps(answer.get("json"))).encode("utf-8"))
+if "late" in answer:
+    sys.stdout.flush(); time.sleep(answer["late"])
+    open(os.path.join(here, "survived"), "w").close()
+sys.exit(answer.get("code", 0))
+'''
+
+
+def done(reply="All done", **changes):
+    return {"json": {"threadId": THREAD, "runId": "run:new", "status": "completed",
+                     "reply": reply, "error": None, **changes}}
+
+
+def state(messages=(), **changes):
+    return {"json": {"messages": list(messages), "error": None, "thread": {
+        "threadId": THREAD, "projectId": PROJECT, "title": "Mine", "status": "completed",
+        "latestRunId": "run:old", "activeRunId": None, "providerInstanceId": "codex",
+        "model": "some-model", "pendingRequestCount": 0, "archived": False, **changes}}}
+
+
+def said(role, text, run="run:new"):
+    return {"role": role, "runId": run, "text": text}
+
+
+class T3Test(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name).resolve()
+        self.enterContext(mock.patch.dict(os.environ, T3CODE_HOME=str(self.root / "T3 home")))
+        self.bin = self.root / "a bin & 5% %PATH% more"  # the shell must not read this
+        self.bin.mkdir()
+        (self.bin / "stub.py").write_text(STUB, encoding="utf-8")
+        if sys.platform == "win32":
+            self.command = self.bin / "t3.cmd"
+            self.command.write_text(  # the shape of the launcher that T3 Code installs
+                "@echo off\r\nsetlocal EnableExtensions DisableDelayedExpansion\r\n"
+                'set "T3CODE_DESKTOP_CLI_LAUNCHER=1"\r\n'
+                f'if exist "{sys.executable}" goto run\r\nexit /b 127\r\n:run\r\n'
+                f'"{sys.executable}" -B "%~dp0stub.py" %*\r\n'
+                'set "t3_exit=%ERRORLEVEL%"\r\nexit /b %t3_exit%\r\n', encoding="ascii")
+        else:
+            self.command = self.bin / "t3"
+            self.command.write_text(
+                f'#!/bin/sh\nexec "{sys.executable}" -B "$(dirname "$0")/stub.py" "$@"\n')
+            self.command.chmod(0o755)
+        self.job = self.root / "job"
+        self.stop = threading.Event()
+        self.new = {"provider": "t3", "executable": str(self.command), "cwd": str(self.root),
+                    "project": PROJECT}
+        self.old = {**self.new, "thread": THREAD}
+
+    def world(self, **answers):
+        (self.bin / "world.json").write_text(json.dumps(answers), encoding="utf-8")
+
+    def calls(self, verb=None):
+        path = self.bin / "calls.jsonl"
+        lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+        calls = [json.loads(line) for line in lines]
+        return [call for call in calls if verb in (None, call["args"][1])]
+
+    def fail(self, error, options, prompt="Do it"):
+        with self.assertRaises(error) as caught:
+            invoke(options, prompt, self.job, self.stop)
+        self.assertIs(type(caught.exception), error)
+        return str(caught.exception)
+
+    # Sending
+
+    def test_a_new_thread_inherits_what_was_not_chosen(self):
+        self.world(start=done("Reply é\r\n  \"quoted\" \n"))
+        prompt = "  Zeile é \"&|%PATH%^!\r\n-- $(x) `y`\n"
+        self.assertEqual(invoke(self.new, prompt, self.job, self.stop),
+                         "Reply é\r\n  \"quoted\" \n".encode())
+        [call] = self.calls()
+        self.assertEqual(call["sent"], prompt)
+        self.assertEqual(Path(call["cwd"]), self.root)
+        title = call["args"][5]
+        self.assertRegex(title, r"^Swarm job [0-9a-f]{16}$")
+        self.assertEqual(call["args"],
+                         ["thread", "start", "--wait", "--json", "--title", title, PROJECT, "-"])
+
+    def test_choices_for_a_new_thread(self):
+        self.world(start=done())
+        options = {**self.new, "project": str(self.root), "provider_instance": "codex_work",
+                   "model": "m & echo x", "effort": "high", "t3_options": {"fast": True, "a": "b c"}}
+        invoke(options, "Do it", self.job, self.stop)
+        self.assertEqual(self.calls()[0]["args"][6:], [
+            "--provider", "codex_work", "--model", "m & echo x", "--option", "fast=true",
+            "--option", "a=b c", "--option", "reasoningEffort=high", str(self.root), "-"])
+
+    def test_effort_is_named_for_the_provider(self):
+        self.assertEqual(_t3._effort_option("claudeAgent"), "effort")
+        with self.assertRaises(T3NotSent):
+            _t3._effort_option("cursor")
+
+    def test_no_project_means_the_working_folder(self):
+        self.world(start=done())
+        invoke({**self.new, "project": None}, "Do it", self.job, self.stop)
+        self.assertEqual(self.calls()[0]["args"][-2], str(self.root))
+
+    def test_an_existing_thread_is_looked_at_and_keeps_its_settings(self):
+        self.world(show=state(), send=done())
+        options = {**self.old, "provider_instance": "codex", "model": "some-model"}
+        self.assertEqual(invoke(options, "Do it", self.job, self.stop), b"All done")
+        self.assertEqual([call["args"] for call in self.calls()], [
+            ["thread", "show", "--json", "--messages", "0", THREAD],
+            ["thread", "send", "--wait", "--json", THREAD, "-"]])
+
+    def test_options_can_be_validated_without_t3_or_the_disk(self):
+        both = {"provider_instance": "codex", "model": "m"}
+        gone = str(self.root / "gone")
+        for options in (
+                {}, {"provider": "t3", "cwd": gone}, {"project": gone}, {"project": PROJECT},
+                {"executable": "t3"}, {**both, "effort": "high", "t3_options": {"fast": True}},
+                {"thread": CHILD}, {"thread": CHILD, "model": "m"}):
+            with self.subTest(options=options), mock.patch.object(_t3, "_Child") as child:
+                self.assertIsNone(_t3.validate_options(options))
+                child.assert_not_called()
+        for options in (
+                {"provider": "codex"}, {"cwd": "."}, {"cwd": 1}, {"project": "My project"},
+                {"model": "m"}, {"provider_instance": "codex"}, {"effort": "high"},
+                {"t3_options": {"a": "b"}}, {"t3_options": "a=b"}, {**both, "t3_options": {"a": 1}},
+                {**both, "provider_instance": "cursor", "effort": "high"},
+                {**both, "effort": "low", "t3_options": {"reasoningEffort": "high"}},
+                {"thread": CHILD, "effort": "high"}, {"thread": CHILD, "t3_options": {"a": "b"}},
+                {"thread": ""}, {"thread": "--json"}):
+            with self.subTest(options=options), self.assertRaises(T3NotSent):
+                _t3.validate_options(options)
+
+    def test_bad_options_send_nothing(self):
+        self.world(start=done(), show=state(), send=done())
+        both = {"provider_instance": "codex", "model": "m"}
+        for options in (
+                {**self.new, "provider": "other"}, {**self.new, "executable": "t3"},
+                {**self.new, "executable": str(self.root / "gone.cmd")},
+                {**self.new, "cwd": "."}, {**self.new, "project": "My project"},
+                {**self.new, "project": str(self.root / "gone")}, {**self.new, "project": "--json"},
+                {**self.new, "model": "m"}, {**self.new, "effort": "high"},
+                {**self.new, "t3_options": {"a": "b"}}, {**self.new, **both, "model": "m\nn"},
+                {**self.new, **both, "t3_options": {"a=b": "c"}},
+                {**self.new, **both, "t3_options": {"a": None}},
+                {**self.new, **both, "effort": "low", "t3_options": {"reasoningEffort": "high"}},
+                {**self.old, "effort": "high"}, {**self.old, "t3_options": {"a": "b"}},
+                {**self.old, "thread": ""}):
+            with self.subTest(options=options):
+                self.fail(T3NotSent, options)
+                self.assertFalse(ready(options))
+        for prompt in ("", " \n", "x" * (_t3.MAX_PROMPT + 1), "\ud800"):
+            self.fail(T3NotSent, self.new, prompt)
+        self.assertEqual(self.calls(), [])
+        self.assertFalse((self.job / _t3.INTENT).exists())
+
+    @unittest.skipUnless(sys.platform == "win32", "cmd.exe")
+    def test_text_that_cmd_would_change_is_refused_before_sending(self):
+        self.world(start=done())
+        for model in ('a" & echo b', '%3A" & echo b'):
+            self.fail(T3NotSent, {**self.new, "provider_instance": "codex", "model": model})
+            self.assertFalse(ready({**self.old, "thread": model}))
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(list(self.job.iterdir()), [])  # so it can be corrected and sent
+
+    def test_a_thread_id_with_percent_signs_arrives_unchanged(self):
+        # Variables that a shell would find in the id, one of them with a command in it
+        trap = {"3Amcp": f'" & echo x> "{self.root / "ran"}" & "', "3Adelegate-task": "changed"}
+        with mock.patch.dict(os.environ, trap):
+            self.world(show=state(threadId=CHILD), send=done(threadId=CHILD))
+            options = {**self.old, "thread": CHILD}
+            self.assertTrue(ready(options))
+            self.assertEqual(invoke(options, "Do it", self.job, self.stop), b"All done")
+            (self.job / _t3.OUTPUT).unlink()  # so that `recover` asks for the thread
+            self.world(show=state([said("user", "Do it"), said("assistant", "Final")],
+                                  threadId=CHILD, latestRunId="run:new"))
+            self.assertEqual(recover(options, self.job), b"Final")
+        look = ["thread", "show", "--json", "--messages"]
+        self.assertEqual([call["args"] for call in self.calls()], [
+            [*look, "0", CHILD], [*look, "0", CHILD],
+            ["thread", "send", "--wait", "--json", CHILD, "-"],
+            [*look, str(_t3.RECENT_MESSAGES), CHILD]])
+        self.assertFalse((self.root / "ran").exists())
+
+    def test_text_that_means_something_to_a_shell_arrives_unchanged(self):
+        texts = ["%", "%%", "100%", "%PATH%", "%%PATH%%", "^%PATH^%", "%PATH:~0,5%", "%*", "%1",
+                 "%~dp0", "%SWARM_PERCENT%", "!PATH!", "%3A & echo x> ran", "a|b<c>d^e(f)", "%3A\\",
+                 "é%3A"]
+        self.world(start=done())
+        invoke({**self.new, "provider_instance": "codex", "model": CHILD,
+                "t3_options": {f"o{i}": text for i, text in enumerate(texts)}},
+               "Do it", self.job, self.stop)
+        [call] = self.calls()
+        self.assertEqual(call["args"][9], CHILD)
+        self.assertEqual(call["args"][11:-2:2], [f"o{i}={text}" for i, text in enumerate(texts)])
+        self.assertFalse((self.root / "ran").exists())
+
+    # Availability
+
+    def test_ready_only_when_nothing_is_disturbed(self):
+        self.world(show=state())
+        self.assertTrue(ready(self.old))
+        for change in (
+                {"status": "running"}, {"status": "waiting"}, {"status": "new word"},
+                {"activeRunId": "run:x"}, {"pendingRequestCount": 1}, {"pendingRequestCount": None},
+                {"pendingBackgroundTasks": [{"taskId": "x"}]}, {"blockedOnThreadWait": True},
+                {"archived": True}, {"archived": None}, {"readOnly": True},
+                {"projectId": "other"}, {"threadId": "other"}):
+            with self.subTest(change=change):
+                self.world(show=state(**change), send=done())
+                self.assertFalse(ready(self.old))
+                self.fail(T3NotSent, self.old)
+        for option in ({"model": "another"}, {"provider_instance": "another"}):
+            self.world(show=state())
+            self.assertFalse(ready({**self.old, **option}))
+        for answer in ({"code": 1, "errors": "down"}, {"raw": "no"}, {"json": []}):
+            self.world(show=answer)
+            self.assertFalse(ready(self.old))
+        self.assertEqual({call["args"][1] for call in self.calls()}, {"show"})
+
+    def test_ready_for_a_new_thread_does_not_run_the_command(self):
+        self.assertTrue(ready(self.new))
+        self.assertEqual(self.calls(), [])
+
+    def test_a_command_that_does_not_answer_is_ended(self):
+        self.world(show={"sleep": 60})
+        with mock.patch.object(_t3, "QUERY_SECONDS", 0.5):
+            started = time.monotonic()
+            self.assertFalse(ready(self.old))
+        self.assertLess(time.monotonic() - started, 15)
+
+    # Outcomes that are not a reply
+
+    def test_no_reply_is_an_error_and_is_never_sent_again(self):
+        for answer in (done(None, status="failed") | {"code": 1},
+                       done(None, status="waiting") | {"code": 2}, done(None),
+                       done() | {"code": 1}, done(runId=None),
+                       {"raw": '{"threadId": "x"'}, {"json": []}, {"code": 1, "errors": "secret"}):
+            with self.subTest(answer=answer):
+                before = len(self.calls("start"))
+                self.job = self.root / f"job{before}"
+                self.world(start=answer, list={"json": []}, show=state())
+                self.assertNotIn("secret", self.fail(T3Error, self.new))
+                self.assertIn("already", self.fail(T3Error, self.new))
+                self.assertEqual(len(self.calls("start")), before + 1)
+
+    def test_an_answer_about_something_else_is_refused(self):
+        for change in ({"threadId": "thread:other"}, {"runId": "run:old"}):
+            self.job = self.root / next(iter(change))
+            self.world(show=state(), send=done(**change))
+            self.fail(T3Error, self.old)
+            self.assertIsNone(recover(self.old, self.job))
+
+    def test_stop_ends_the_command_and_its_child(self):
+        self.world(start={**done(), "raw": "", "late": 4})
+        threading.Timer(1.5, self.stop.set).start()
+        started = time.monotonic()
+        self.fail(T3Error, self.new)
+        self.assertLess(time.monotonic() - started, 4)
+        time.sleep(4)
+        self.assertEqual(len(self.calls("start")), 1)
+        self.assertFalse((self.bin / "survived").exists())
+
+    def test_stopped_before_sending(self):
+        self.stop.set()
+        self.fail(T3NotSent, self.new)
+        self.assertEqual(self.calls(), [])
+
+    def test_a_command_that_cannot_start_can_be_tried_again(self):
+        self.world(start=done())
+        with mock.patch.object(_t3.subprocess, "Popen", side_effect=OSError):
+            self.fail(T3NotSent, self.new)
+        self.assertEqual(invoke(self.new, "Do it", self.job, self.stop), b"All done")
+
+    # Recovery
+
+    def interrupted(self, options, prompt="Do it"):
+        """Sent, and this process ended before the answer was printed."""
+        self.world(show=state(), start={"raw": ""}, send={"raw": ""})
+        self.fail(T3Error, options, prompt)
+        return self.calls()[-1]["args"]
+
+    def test_recover_reads_the_finished_answer_first(self):
+        self.world(show=state(), send=done("é "))
+        invoke(self.old, "Do it", self.job, self.stop)
+        count = len(self.calls())
+        self.assertEqual(recover(self.old, self.job), "é ".encode())
+        self.assertEqual(len(self.calls()), count)
+        self.assertIsNone(recover({**self.old, "thread": "other"}, self.job))
+        self.assertIsNone(recover(self.new, self.job))
+
+    def test_recover_finds_the_new_thread_by_its_title(self):
+        title = self.interrupted(self.new, " Do it\r\nnow \n")[5]
+        item = {"threadId": THREAD, "title": title}
+        shown = state([said("user", "Do it\r\nnow"), said("assistant", "Working"),
+                       said("assistant", " Final\n")], latestRunId="run:new")
+        self.world(list={"json": [{"threadId": "x", "title": "Mine"}, item]}, show=shown)
+        self.assertEqual(recover(self.new, self.job), b" Final\n")
+        self.assertEqual(self.calls("list")[0]["args"],
+                         ["thread", "list", "--json", "--project", PROJECT])
+        for listed in ([], [item, item], {}):
+            self.world(list={"json": listed}, show=shown)
+            self.assertIsNone(recover(self.new, self.job))
+        self.assertEqual(len(self.calls("start")), 1)
+
+    def test_recover_in_an_existing_thread_needs_an_exact_match(self):
+        self.interrupted(self.old)
+        earlier = [said("user", "Before", "run:old"), said("assistant", "Old", "run:old")]
+        ours = [said("user", "Do it"), said("assistant", "Final")]
+        new = {"latestRunId": "run:new"}
+        self.world(show=state(earlier + ours, **new))
+        self.assertEqual(recover(self.old, self.job), b"Final")
+        # A later run cannot replace an answer we already attributed to this run.
+        self.world(show=state(ours + [said("assistant", "Later", "run:wake")],
+                              latestRunId="run:wake"))
+        self.assertIsNone(recover(self.old, self.job))
+        for name, shown in {
+            "not there": state(earlier),
+            "other text": state([said("user", "Do it!"), ours[1]], **new),
+            "twice": state(ours + ours, **new),
+            "sent before this job": state([said("user", "Do it", "run:old"),
+                                           said("assistant", "Old", "run:old")]),
+            "sent before, then other work": state([said("user", "Do it", "run:older"), *earlier]),
+            "someone wrote after it": state(ours + [said("user", "More", "run:x"),
+                                                    said("assistant", "Ok", "run:x")],
+                                            latestRunId="run:x"),
+            "no reply": state(ours[:1], **new),
+            "reply of another run": state(ours, latestRunId="run:x"),
+            "running": state(ours, status="running", activeRunId="run:new", **new),
+            "background work": state(ours, pendingBackgroundTasks=[{}], **new),
+            "failed": state(ours, status="failed", **new),
+            "needs a person": state(ours, pendingRequestCount=1, **new),
+            "unreadable": {"code": 1},
+        }.items():
+            with self.subTest(name):
+                self.world(show=shown)
+                self.assertIsNone(recover(self.old, self.job))
+        self.assertEqual(len(self.calls("send")), 1)
+
+    def test_recover_a_reply_continued_by_background_work(self):
+        self.interrupted(self.old)
+        self.world(show=state([said("user", "Do it"), said("assistant", "Working"),
+                               said("assistant", "Later", "run:wake")],
+                              latestRunId="run:wake"))
+        self.assertEqual(recover(self.old, self.job), b"Later")
+        self.assertEqual(len(self.calls("send")), 1)
+
+    def test_only_the_exact_active_message_counts_as_still_running(self):
+        self.interrupted(self.old)
+        ours = said("user", "Do it")
+        for messages, active, expected in (
+                ([ours], "run:new", True), ([ours], "run:other", False),
+                ([ours, ours], "run:new", False), ([], "run:new", False),
+                ([said("user", "Other")], "run:new", False),
+                ([said("user", "Do it", "run:old")], "run:old", False)):
+            with self.subTest(messages=messages, active=active):
+                self.world(show=state(messages, status="running", activeRunId=active,
+                                      latestRunId=active))
+                if expected:
+                    with self.assertRaises(_t3.T3Running):
+                        recover(self.old, self.job, report_running=True)
+                else:
+                    self.assertIsNone(recover(self.old, self.job, report_running=True))
+        self.assertEqual(len(self.calls("send")), 1)
+
+    def test_recover_after_a_person_answered(self):
+        self.world(show=state(), send=done(None, status="waiting") | {"code": 2})
+        self.fail(T3Error, self.old)
+        self.world(show=state([said("user", "Do it"), said("assistant", "Final")],
+                              latestRunId="run:new"))
+        self.assertEqual(recover(self.old, self.job), b"Final")
+
+    def test_running_or_complete_history_must_agree_with_the_waiting_run(self):
+        self.world(show=state(), send=done(None, status="waiting") | {"code": 2})
+        self.fail(T3Error, self.old)
+        messages = [said("user", "Do it", "other"), said("assistant", "Final", "other")]
+        for status, active in (("running", "other"), ("completed", None)):
+            self.world(show=state(messages, status=status, activeRunId=active,
+                                  latestRunId="other"))
+            self.assertIsNone(recover(self.old, self.job, report_running=True))
+        self.assertEqual(len(self.calls("send")), 1)
+
+    def test_recover_without_a_record(self):
+        self.assertIsNone(recover(self.new, self.job))
+        self.job.mkdir()
+        (self.job / _t3.INTENT).write_bytes(b"[]")
+        self.assertIsNone(recover(self.new, self.job))
+        self.assertEqual(self.calls(), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

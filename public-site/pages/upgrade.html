@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="Run Swarmarium 0.5.0 beside 0.4.0 with an environment and records of its own, and go back safely.">
+<title>Moving from 0.4.0 | Swarmarium</title>
+<link rel="icon" href="whorl.svg">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to the guide</a>
+<header class="bar">
+<a class="brand" href="index.html"><img src="whorl.svg" alt="" width="34" height="34">Swarmarium</a>
+<nav aria-label="Guides">
+<a href="quickstart.html">Quickstart</a>
+<a href="upgrade.html" aria-current="page">Moving from 0.4.0</a>
+<a href="capabilities.html">What it can do</a>
+<a href="https://github.com/tim-osterhus/swarmarium">GitHub</a>
+</nav>
+</header>
+<main id="main" class="guide">
+<h1 id="moving-from-040">Moving from 0.4.0</h1>
+<p class="note">For the Swarmarium 0.5.0 Developer Preview, a <a href="https://github.com/tim-osterhus/swarmarium/releases/tag/v0.5.0">prerelease on GitHub</a>.</p>
+<p><strong>0.5.0 is a new system with the same name, and there is no migration.</strong> It does not read or change a 0.4.0 project, and 0.4.0 cannot read a 0.5.0 project. Run them side by side, start new work in 0.5.0 when you are ready, and keep 0.4.0 and its records as they are.</p>
+<p>Check <a href="capabilities.html#not-in-050">what is not in 0.5.0</a> before you plan to move. If you rely on something listed there, stay on 0.4.0.</p>
+<nav class="contents" aria-label="On this page">
+<p>On this page</p>
+<ul>
+<li><a href="#keep-them-apart">Keep them apart</a></li>
+<li><a href="#before-you-try-050">Before you try 0.5.0</a></li>
+<li><a href="#move-new-work">Move new work</a></li>
+<li><a href="#go-back">Go back</a></li>
+</ul>
+</nav>
+<h2 id="keep-them-apart">Keep them apart</h2>
+<p><strong>Install 0.5.0 in a new virtual environment.</strong> Both versions are the package <code>swarmarium</code> and the command <code>swarmarium</code>. Installing one where the other is replaces it. The <a href="quickstart.html#1-install">quickstart</a> uses an environment of its own.</p>
+<div class="scroll" tabindex="0" role="group" aria-label="Table"><table>
+<thead><tr><td></td><th scope="col">0.4.0</th><th scope="col">0.5.0</th></tr></thead>
+<tbody>
+<tr><th scope="row">Commands</th><td><code>swarmarium</code></td><td><code>swarmarium</code>, and <code>swarm</code> for short</td></tr>
+<tr><th scope="row">As a Python module</th><td><code>python -m swarmarium</code></td><td><code>python -m swarm</code></td></tr>
+<tr><th scope="row">Project records</th><td>The <code>--home</code> folder</td><td>The folder you give to <code>init</code></td></tr>
+<tr><th scope="row">Local address</th><td>The port you chose</td><td>A free port on <code>127.0.0.1</code>, new at each start</td></tr>
+<tr><th scope="row">Settings in the environment</th><td><code>SWARMARIUM_...</code></td><td>None needed</td></tr>
+</tbody></table></div>
+<p><strong>Check which one a window uses</strong> with <code>swarmarium --version</code>. 0.5.0 prints <code>swarmarium 0.5.0</code>. 0.4.0 does not know this option and prints an error. To see where the command is, use <code>Get-Command swarmarium -All</code> in PowerShell or <code>type -a swarmarium</code> on a Mac or Linux.</p>
+<p><strong>With both on one <code>PATH</code>, the first folder wins.</strong> Use a separate window for each environment. For an installed copy, use that environment's Python to check the version with <code>python -c "from importlib.metadata import version; print(version('swarmarium'))"</code>. You can also call the preview directly.</p>
+<pre tabindex="0"><code>"$HOME/swarmarium-0.5/bin/swarmarium" --version              # Mac or Linux
+&amp; "$HOME\swarmarium-0.5\Scripts\swarmarium.exe" --version    # Windows PowerShell</code></pre>
+<p><strong>Some commands share a name and do different things.</strong> Old scripts do not work with 0.5.0.</p>
+<div class="scroll" tabindex="0" role="group" aria-label="Table"><table>
+<thead><tr><th scope="col">Command</th><th scope="col">0.4.0</th><th scope="col">0.5.0</th></tr></thead>
+<tbody>
+<tr><th scope="row"><code>init</code></th><td><code>--home</code>, <code>--owner</code>, <code>--project</code></td><td>A records folder, <code>--worker</code> and <code>--reviewer</code></td></tr>
+<tr><th scope="row"><code>serve</code></th><td>Starts the gateway only</td><td>Starts the hub, and your worker and reviewer agents</td></tr>
+<tr><th scope="row"><code>connect</code></th><td>Checks the connection to a gateway</td><td>Joins another person's project with your Codex</td></tr>
+<tr><th scope="row"><code>inbox</code></th><td>Messages to a worker or reviewer</td><td>Requests to the owner for a particular worker</td></tr>
+<tr><th scope="row"><code>withdraw</code></th><td>Ends a session's announcement</td><td>Ends a share for good</td></tr>
+</tbody></table></div>
+<h2 id="before-you-try-050">Before you try 0.5.0</h2>
+<ol>
+<li><strong>Leave the 0.4.0 environment in place</strong>, with its exact wheel or source archive.</li>
+<li><strong>Back up the 0.4.0 project while it is stopped.</strong> Copy the whole home folder, including any <code>-wal</code> and <code>-shm</code> files, and follow the backup steps in the 0.4.0 owner guide. The copy holds credentials, so keep it private.</li>
+<li><strong>Use a new records folder</strong> for 0.5.0. Never give it a 0.4.0 home. <code>init</code> refuses a folder that has something in it.</li>
+<li><strong>Start with a separate working folder</strong>, such as a second checkout. Both versions can run at once, but agents in the same folder can change each other's files.</li>
+<li><strong>Do not give both versions the same agent thread.</strong> Neither knows about the other's work.</li>
+</ol>
+<p>If you <a href="quickstart.html#order-from-an-mcp-app">add 0.5.0 to an MCP app</a>, give the entry a new name and keep the old one. Turn on only one of them while you work, because some tools have the same names in both. A 0.4.0 token or connector file does not work in 0.5.0. Use <code>allow-creator</code> for each project.</p>
+<h2 id="move-new-work">Move new work</h2>
+<p>There is no switch to flip. Do this for one project at a time.</p>
+<ol>
+<li><strong>Finish in 0.4.0.</strong> Let open orders be reviewed, and save the results you need. Settle anything uncertain there. Do not order the same work again in 0.5.0 until you know it did not run.</li>
+<li><strong>Stop new pickup in 0.4.0.</strong> If you use its listener, run <code>listener.py pause</code>, wait for <code>listener.py status</code> to show nothing running and stop the listener. Then stop the gateway.</li>
+<li><strong>Register the folder in 0.5.0</strong> and run one harmless order through review and result.</li>
+<li><strong>Invite people again.</strong> Each one reads and accepts a new offer. Consent given in 0.4.0 does not count. You can invite people on the same computer. Linking another computer needs a workspace that this release does not include. An app that places orders needs new access too, and its orders need a shared worker and reviewer, because your personal agents do not take them.</li>
+<li><strong>Keep the 0.4.0 home</strong> for as long as you may need its history.</li>
+</ol>
+<p>These stay behind in 0.4.0: orders, results, reviews and audit history, messages and receipts, checkpoints, devices, grants and tokens, budgets, and standing policies.</p>
+<p>People who joined a 0.4.0 project keep their setup. Leave every folder that 0.4.0 made where it is. On a Mac that includes <code>~/Library/Application Support/Swarmarium</code> and <code>Swarmarium Contributor</code>.</p>
+<h2 id="go-back">Go back</h2>
+<p>Going back means using the original 0.4.0 environment and home again. Nothing is converted. Here <code>P</code> is the 0.5.0 records folder from the quickstart.</p>
+<ol>
+<li>Turn off the 0.5.0 entry in your MCP app and stop placing orders. While <code>serve</code> runs, check <code>swarmarium orders "$P"</code> and save approved results. Check each connector's orders separately with <code>swarmarium orders FILE --project NAME</code>. For anything <code>working</code> or <code>uncertain</code>, find out what the agent did before ordering it again.</li>
+<li>Stop <code>serve</code> with Ctrl+C once it says <code>"state": "waiting"</code>. A T3 thread can continue after that.</li>
+<li>Open a new window and use the original 0.4.0 environment. Check for version <code>0.4.0</code> as above. If you ran from source, return to that source folder and use <code>python -m swarmarium</code>.</li>
+<li>Start the 0.4.0 gateway with the <strong>same home and port as before</strong>. Check its health, then turn the old MCP entry back on and resume any paused listener as the 0.4.0 operator guide describes. You need the backup only if that home was damaged. An old copy can bring back access that was revoked since.</li>
+</ol>
+<p>If the 0.4.0 environment is gone, make a new one and install your saved 0.4.0 wheel or source archive there. Do not install 0.4.0 into the 0.5.0 environment. Any earlier versions still offered are under <a href="https://github.com/tim-osterhus/swarmarium/releases">releases</a>.</p>
+<p><strong>What going back does not do</strong></p>
+<ul>
+<li>It does not bring 0.5.0 orders into 0.4.0. They stay readable in 0.5.0.</li>
+<li>It does not undo changes that agents made to your files. Use version control for that.</li>
+<li>It does not end access that you gave others in 0.5.0. If you are leaving for good, run <code>swarmarium withdraw "$P" --principal NAME</code> in a 0.5.0 window for each person, and <code>swarmarium retire-creator "$P" --config FILE</code> for each app. Turning an app's entry off does not end its access.</li>
+</ul>
+<p><strong>Keep the 0.5.0 records folder</strong> until you no longer need its orders or its proof of what ran. To remove only the program, delete its virtual environment. That leaves every records folder alone.</p>
+</main>
+<footer class="foot">
+<p>Swarmarium 0.5.0 Developer Preview. <a href="https://github.com/tim-osterhus/swarmarium/blob/v0.5.0/LICENSE">AGPL-3.0-only</a>.</p>
+<ul>
+<li><a href="https://github.com/tim-osterhus/swarmarium/releases/tag/v0.5.0">Release</a></li>
+<li><a href="https://github.com/tim-osterhus/swarmarium/tree/v0.5.0">Source</a></li>
+<li><a href="https://github.com/tim-osterhus/swarmarium/issues">Issues</a></li>
+</ul>
+</footer>
+</body>
+</html>

@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="Download, verify and install Swarmarium 0.5.0, place a first order and save the approved result.">
+<title>Quickstart | Swarmarium</title>
+<link rel="icon" href="whorl.svg">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to the guide</a>
+<header class="bar">
+<a class="brand" href="index.html"><img src="whorl.svg" alt="" width="34" height="34">Swarmarium</a>
+<nav aria-label="Guides">
+<a href="quickstart.html" aria-current="page">Quickstart</a>
+<a href="upgrade.html">Moving from 0.4.0</a>
+<a href="capabilities.html">What it can do</a>
+<a href="https://github.com/tim-osterhus/swarmarium">GitHub</a>
+</nav>
+</header>
+<main id="main" class="guide">
+<h1 id="quickstart">Quickstart</h1>
+<p class="note">For the Swarmarium 0.5.0 Developer Preview, a <a href="https://github.com/tim-osterhus/swarmarium/releases/tag/v0.5.0">prerelease on GitHub</a>.</p>
+<p>You will register one folder, place an order, have a second agent review the work and save the approved result. The project's records stay on your computer.</p>
+<p><strong>This uses your agents for real.</strong> Each order runs a worker and a reviewer on your own provider plans. Placing an order sends its text and attached files to those providers.</p>
+<nav class="contents" aria-label="On this page">
+<p>On this page</p>
+<ul>
+<li><a href="#before-you-start">Before you start</a></li>
+<li><a href="#1-install">1. Install</a></li>
+<li><a href="#2-open-a-window-for-it">2. Open a window for it</a></li>
+<li><a href="#3-register-the-folder">3. Register the folder</a></li>
+<li><a href="#4-start-it">4. Start it</a></li>
+<li><a href="#5-place-an-order">5. Place an order</a></li>
+<li><a href="#6-save-the-approved-result">6. Save the approved result</a></li>
+<li><a href="#7-stop-and-continue">7. Stop and continue</a></li>
+<li><a href="#choose-who-gets-an-order">Choose who gets an order</a></li>
+<li><a href="#continue-from-a-finished-order">Continue from a finished order</a></li>
+<li><a href="#order-from-an-mcp-app">Order from an MCP app</a></li>
+<li><a href="#notes-for-your-system">Notes for your system</a></li>
+<li><a href="#if-it-does-not-move">If it does not move</a></li>
+<li><a href="#remove-it-or-go-back">Remove it, or go back</a></li>
+<li><a href="#get-help">Get help</a></li>
+</ul>
+</nav>
+<h2 id="before-you-start">Before you start</h2>
+<ul>
+<li>Python 3.11 or later.</li>
+<li><code>codex</code>, <code>claude</code> or <code>t3</code> on your <code>PATH</code>, signed in as usual. One of them can do both jobs.</li>
+<li>A folder to work in. For a first try, use one without secrets, under version control. Codex may refuse to start outside a Git repository.</li>
+</ul>
+<p>If you use 0.4.0, read <a href="upgrade.html">Moving from 0.4.0</a> first. Both versions have the same package name and command, so 0.5.0 <strong>needs a new virtual environment</strong>.</p>
+<h2 id="1-install">1. Install</h2>
+<p>This downloads the wheel, checks it and installs it in a virtual environment of its own. An installed 0.4.0 is not touched. Use these files, not <code>pip install swarmarium</code> by name.</p>
+<h3 id="download">Download</h3>
+<p>Get these two files from <a href="https://github.com/tim-osterhus/swarmarium/releases/tag/v0.5.0">the 0.5.0 release</a>, into the same folder:</p>
+<ul>
+<li><a href="https://github.com/tim-osterhus/swarmarium/releases/download/v0.5.0/swarmarium-0.5.0-py3-none-any.whl"><code>swarmarium-0.5.0-py3-none-any.whl</code></a>, the program</li>
+<li><a href="https://github.com/tim-osterhus/swarmarium/releases/download/v0.5.0/SHA256SUMS"><code>SHA256SUMS</code></a>, the checksums</li>
+</ul>
+<p>Or from a terminal. Windows PowerShell:</p>
+<pre tabindex="0"><code>mkdir "$HOME\swarmarium-0.5-download"
+cd "$HOME\swarmarium-0.5-download"
+$Release = "https://github.com/tim-osterhus/swarmarium/releases/download/v0.5.0"
+$Wheel = "swarmarium-0.5.0-py3-none-any.whl"
+Invoke-WebRequest -UseBasicParsing "$Release/$Wheel" -OutFile $Wheel
+Invoke-WebRequest -UseBasicParsing "$Release/SHA256SUMS" -OutFile SHA256SUMS</code></pre>
+<p>Mac or Linux:</p>
+<pre tabindex="0"><code>mkdir "$HOME/swarmarium-0.5-download"
+cd "$HOME/swarmarium-0.5-download"
+curl -fLO https://github.com/tim-osterhus/swarmarium/releases/download/v0.5.0/swarmarium-0.5.0-py3-none-any.whl
+curl -fLO https://github.com/tim-osterhus/swarmarium/releases/download/v0.5.0/SHA256SUMS</code></pre>
+<h3 id="verify">Verify</h3>
+<p>Run this in the download folder. <strong>Stop if it does not succeed</strong>, delete both files and download them again.</p>
+<p>Windows PowerShell. It must print <code>True</code>:</p>
+<pre tabindex="0"><code>$Wheel = "swarmarium-0.5.0-py3-none-any.whl"
+$Line = Select-String -Path SHA256SUMS -Pattern $Wheel -SimpleMatch
+(Get-FileHash $Wheel -Algorithm SHA256).Hash -eq ($Line.Line -split " ")[0]</code></pre>
+<p>Mac. It must print <code>swarmarium-0.5.0-py3-none-any.whl: OK</code>:</p>
+<pre tabindex="0"><code>grep 'swarmarium-0.5.0-py3-none-any.whl$' SHA256SUMS | shasum -a 256 -c -</code></pre>
+<p>Linux. It must print the same:</p>
+<pre tabindex="0"><code>grep 'swarmarium-0.5.0-py3-none-any.whl$' SHA256SUMS | sha256sum -c -</code></pre>
+<p>A match means that the file is the one the release lists. Both come from the same place, so it does not prove who made them.</p>
+<h3 id="install-in-a-new-environment">Install in a new environment</h3>
+<p>Stay in the download folder. Windows PowerShell:</p>
+<pre tabindex="0"><code>python -m venv "$HOME\swarmarium-0.5"
+&amp; "$HOME\swarmarium-0.5\Scripts\python.exe" -m pip install --no-index .\swarmarium-0.5.0-py3-none-any.whl</code></pre>
+<p>Mac or Linux:</p>
+<pre tabindex="0"><code>python3 -m venv "$HOME/swarmarium-0.5"
+"$HOME/swarmarium-0.5/bin/python" -m pip install --no-index ./swarmarium-0.5.0-py3-none-any.whl</code></pre>
+<p>If you already have a folder called <code>swarmarium-0.5</code>, choose another name here and in step 2. The base package needs no other packages, so <code>--no-index</code> keeps pip from downloading any.</p>
+<h3 id="or-use-the-source">Or use the source</h3>
+<p>The release also has <a href="https://github.com/tim-osterhus/swarmarium/releases/download/v0.5.0/swarmarium-0.5.0.tar.gz"><code>swarmarium-0.5.0.tar.gz</code></a>, the source of the package alone, and <a href="https://github.com/tim-osterhus/swarmarium/releases/download/v0.5.0/swarmarium-0.5.0-source.zip"><code>swarmarium-0.5.0-source.zip</code></a>, the source tree with the guides and tests. Verify either one in the same way, with its own name. To install from source, unpack it and run <code>python -m pip install .</code> in the folder with <code>pyproject.toml</code>, with the new environment's Python. pip may download setuptools 77.0.3 or newer for that.</p>
+<h2 id="2-open-a-window-for-it">2. Open a window for it</h2>
+<p>Do this in <strong>every new window</strong>. It puts 0.5.0 first in that window and changes nothing else. Replace the project folder with yours. <code>P</code> is a new folder for the project's records and tokens. Keep it private and out of synced storage.</p>
+<p>Windows PowerShell:</p>
+<pre tabindex="0"><code>$env:Path = "$HOME\swarmarium-0.5\Scripts;$env:Path"
+$P = "$HOME\swarmarium-projects\my-app"
+swarmarium --version</code></pre>
+<p>Mac or Linux:</p>
+<pre tabindex="0"><code>export PATH="$HOME/swarmarium-0.5/bin:$PATH"
+P="$HOME/swarmarium-projects/my-app"
+swarmarium --version</code></pre>
+<p>This must print <code>swarmarium 0.5.0</code>. If you get an error about arguments, check your path. <code>swarm</code> is a shorter name for the same command, and some guides use it.</p>
+<p>The commands from here on are the same in PowerShell, Bash and Zsh.</p>
+<h2 id="3-register-the-folder">3. Register the folder</h2>
+<p>Go to the folder where the agents should work, then choose who works and who reviews.</p>
+<pre tabindex="0"><code>swarmarium init "$P" --worker codex --reviewer claude</code></pre>
+<p>Name <code>codex</code>, <code>claude</code> or <code>t3</code> twice if you have only one. The reviewer gets a session of its own either way.</p>
+<p>Registering is your permission for these two agents to do and review your own orders, with no limit on number or time. They keep their usual settings, tools and rights. Nothing runs yet.</p>
+<h2 id="4-start-it">4. Start it</h2>
+<pre tabindex="0"><code>swarmarium serve "$P"</code></pre>
+<p>Leave this window open. It prints a line of JSON for each change. Nobody can answer a permission question from an agent here, so allow what the work needs in that agent's own settings first.</p>
+<h2 id="5-place-an-order">5. Place an order</h2>
+<p>Open a second window, repeat step 2 there, then:</p>
+<pre tabindex="0"><code>swarmarium order "$P" "List the top-level folders here and say in one line what each holds. Change no files." --id first
+swarmarium status "$P" first --wait 600</code></pre>
+<p><code>--wait</code> takes seconds. You can repeat <code>status</code> at any time. It gives the state, the reason and your next step.</p>
+<h2 id="6-save-the-approved-result">6. Save the approved result</h2>
+<pre tabindex="0"><code>swarmarium result "$P" first --output first.md</code></pre>
+<p>The file holds exactly the bytes that the reviewer approved. A review is a model's opinion, so read the result before you rely on it.</p>
+<p>If the reviewer asked for changes, <code>status</code> shows the note. Ask for new work with the revision that <code>status</code> shows:</p>
+<pre tabindex="0"><code>swarmarium revise "$P" first "Also include hidden folders." --revision 1</code></pre>
+<h2 id="7-stop-and-continue">7. Stop and continue</h2>
+<p>Press Ctrl+C in the <code>serve</code> window. Wait until its last line says <code>"state": "waiting"</code> if you can, because stopping can cut a run short. Run <code>serve</code> again to continue from the same records.</p>
+<h2 id="choose-who-gets-an-order">Choose who gets an order</h2>
+<p>While <code>serve</code> runs, see the agents that can take your orders:</p>
+<pre tabindex="0"><code>swarmarium agents "$P"</code></pre>
+<p>You see your own worker, which <code>init</code> calls <code>worker</code>, with a state such as <code>available</code>, <code>busy</code> or <code>offline</code>. Another person's agent is listed only if it reports itself to you.</p>
+<p>Any eligible agent takes an order by itself. To let only one take it, name it. Repeat <code>--agent</code> for more.</p>
+<pre tabindex="0"><code>swarmarium order "$P" "Suggest three names for this project. Change no files." --id second --agent worker</code></pre>
+<p>Nobody else can take that order, also after you revise it. It waits if the agent is away. Naming an agent gives it no permission and starts nothing. While no agent has the order, you can choose again:</p>
+<pre tabindex="0"><code>swarmarium route "$P" second --revision 1 --any</code></pre>
+<p>Use <code>--agent NAME</code> in place of <code>--any</code> to choose others. If the reviewer asked for changes, choose first and then <code>revise</code>.</p>
+<h2 id="continue-from-a-finished-order">Continue from a finished order</h2>
+<p>This places a new order. Its worker gets the earlier order's revision, status and review note, plus the exact result bytes if approved. Choose a worker again if needed. A follow-up does not inherit the earlier order's worker selection.</p>
+<pre tabindex="0"><code>swarmarium order "$P" "Turn that list into a table." --id third --follow-up first</code></pre>
+<p>The new order needs its own review. An order that is still under way cannot be followed up, nor one that is <code>uncertain</code> or <code>withheld</code>, because its work may be done already.</p>
+<h2 id="order-from-an-mcp-app">Order from an MCP app</h2>
+<p>This part is optional. An app that starts local MCP servers can place orders and read the approved results. It becomes a creator of its own, called a connector. <strong>Everyone who uses that connector is the same creator</strong>, so its orders count as other people's work. Your personal agents do not take them.</p>
+<h3 id="give-the-app-agents-that-may-work-for-it">Give the app agents that may work for it</h3>
+<p>Its orders need a worker and a reviewer that are kept to one folder. Codex and Claude Code can do this, and T3 Code cannot. The simplest way is a project of its own. Run these in a window from step 2, in the folder where your personal agents should work:</p>
+<pre tabindex="0"><code>mkdir "$HOME/swarmarium-shared"
+swarmarium init "$HOME/swarmarium-projects/my-app-shared" --project my-app-shared --worker codex --reviewer claude --worker-share "$HOME/swarmarium-shared" --worker-share-provider codex --reviewer-share "$HOME/swarmarium-shared" --reviewer-share-provider claude
+swarmarium serve "$HOME/swarmarium-projects/my-app-shared"</code></pre>
+<p>Put only files in the shared folder that everyone who uses the app may see. The limits come from the program and its file tools, not from the operating system.</p>
+<ul>
+<li><strong>Only one of the two programs?</strong> Name it in all four places, <code>codex</code> or <code>claude</code>.</li>
+<li><strong>The shared worker can only read there.</strong> To let it change files too, add <code>--capability project.read --capability project.write</code> to <code>init</code>.</li>
+<li><strong>Shared Codex</strong> has file tools for text only, without commands or web access. <code>init</code> refuses a Codex or Claude Code that does not support the limits. Update it, or choose the other one.</li>
+<li><strong>A project that you already have</strong> can get shared agents too. See <a href="https://github.com/tim-osterhus/swarmarium/blob/v0.5.0/docs/sharing.md#earlier-registrations">earlier registrations</a>.</li>
+</ul>
+<h3 id="let-the-app-in">Let the app in</h3>
+<p>Open another window as in step 2. Give the app access to the project. This makes the file if it is not there yet, and works whether or not <code>serve</code> is running.</p>
+<pre tabindex="0"><code>swarmarium allow-creator "$HOME/swarmarium-projects/my-app-shared" --config "$HOME/swarmarium-connector/creator.json"
+swarmarium agents "$HOME/swarmarium-connector/creator.json"</code></pre>
+<p>The second command must list <code>worker</code> as <code>shared</code> and <code>available</code>. If the first one says that your own agents do not cover this, its orders wait.</p>
+<p>To add another project, repeat <code>allow-creator</code> with that project's folder and the same file. Each project gets a separate identity and token. <code>agents</code> then needs <code>--project NAME</code>. For a second app that must not see the orders of the first, use another file.</p>
+<p><strong>Do not put your own creator's token in this file</strong>, the one in <code>P/creator</code>. <code>creator-mcp</code> refuses it, because your personal agents would then do what anyone asks through the app.</p>
+<h3 id="start-it-from-the-app">Start it from the app</h3>
+<p>The server needs the <code>mcp</code> package, which pip downloads. In a window set up as in step 2, run this from the folder with the wheel:</p>
+<pre tabindex="0"><code>python -m pip install "./swarmarium-0.5.0-py3-none-any.whl[creator]"</code></pre>
+<p>The app starts the server itself, with this command:</p>
+<pre tabindex="0"><code>swarmarium creator-mcp --config FILE</code></pre>
+<p>Use full paths for the program and the file, because apps often do not have your window's <code>PATH</code>. The program is <code>Scripts\swarmarium.exe</code> in the virtual environment on Windows, and <code>bin/swarmarium</code> elsewhere. For example, in Codex's <code>config.toml</code>:</p>
+<pre tabindex="0"><code>[mcp_servers.swarmarium]
+command = 'FULL PATH OF swarmarium'
+args = ['creator-mcp', '--config', 'FULL PATH OF creator.json']</code></pre>
+<p>Many other apps take the same in JSON. Write each <code>\</code> in a Windows path as <code>\\</code> there.</p>
+<pre tabindex="0"><code>{"mcpServers": {"swarmarium": {"command": "FULL PATH OF swarmarium",
+  "args": ["creator-mcp", "--config", "FULL PATH OF creator.json"]}}}</code></pre>
+<p>The app now has 13 tools. Ask it to call <code>projects</code> and <code>me</code> first. <code>me</code> shows its identity and the agents that can take its orders. It sees only the orders that it placed. It cannot start agents, give access, approve work, or revise or cancel an order. Keep <code>serve</code> running, or orders wait.</p>
+<p>These lines at the very start of an order's description have a special meaning:</p>
+<div class="scroll" tabindex="0" role="group" aria-label="Table"><table>
+<thead><tr><th scope="col">Line</th><th scope="col">Effect</th></tr></thead>
+<tbody>
+<tr><th scope="row"><code>Route to agent: worker</code></th><td>Only this agent may take the order. Separate several names with commas</td></tr>
+<tr><th scope="row"><code>Follow-up to: WORK_ORDER_ID version 1</code></th><td>The worker gets the earlier order's details and any approved result. Use the version that <code>work_status</code> shows</td></tr>
+</tbody></table></div>
+<h3 id="take-the-app-out-again">Take the app out again</h3>
+<p>End its access to one project. Its access to others stays.</p>
+<pre tabindex="0"><code>swarmarium retire-creator "$HOME/swarmarium-projects/my-app-shared" --config "$HOME/swarmarium-connector/creator.json"</code></pre>
+<p>The hub refuses it from then on, even if its token was copied. Orders that it placed stay, and agents can still take open ones. Add <code>--cancel-orders</code> to cancel the unfinished ones, which does not stop a run that has started. Deleting the file alone ends nothing. To see who has access, use <code>swarmarium creators</code> with the project's folder. <a href="https://github.com/tim-osterhus/swarmarium/blob/v0.5.0/docs/creator-access.md">More about connectors</a>.</p>
+<h2 id="notes-for-your-system">Notes for your system</h2>
+<p><strong>Windows.</strong> Setting <code>Path</code> as in step 2 avoids <code>Activate.ps1</code>, which some systems block. Python from python.org or winget works.</p>
+<p><strong>Mac.</strong> Apple's own <code>python3</code> can be older than 3.11. Check with <code>python3 --version</code>. Work stops while the Mac sleeps.</p>
+<p><strong>Linux.</strong> Install the same wheel as above. There is no separate Linux download. Many distributions refuse <code>pip install</code> into the system's Python, so keep to the virtual environment. On Debian and Ubuntu, <code>python3 -m venv</code> may need the <code>python3-venv</code> package first. 0.5.0 is not yet qualified on Linux. Try it on a disposable folder first.</p>
+<p>Nothing here starts at login. After a restart, run <code>serve</code> again, or add it to the service manager you already use. See <a href="https://github.com/tim-osterhus/swarmarium/blob/v0.5.0/docs/service.md#start-at-login">Start at login</a>.</p>
+<h2 id="if-it-does-not-move">If it does not move</h2>
+<div class="scroll" tabindex="0" role="group" aria-label="Table"><table>
+<thead><tr><th scope="col">What you see</th><th scope="col">What to do</th></tr></thead>
+<tbody>
+<tr><th scope="row"><code>status</code> stays <code>open</code></th><td>Look for <code>skipped</code> and <code>checks</code> in the <code>serve</code> window. The agent may be signed out or not on that window's <code>PATH</code></td></tr>
+<tr><th scope="row">Codex refuses the folder</th><td>Use a folder that Codex trusts, such as a Git repository. The order is tried again by itself</td></tr>
+<tr><th scope="row"><code>uncertain</code></th><td>The work may have run. Look at the agent's own history before you order it again</td></tr>
+<tr><th scope="row">An app's order stays <code>open</code></th><td>Its project needs a shared worker, and a shared reviewer after that. See <a href="#order-from-an-mcp-app">Order from an MCP app</a></td></tr>
+<tr><th scope="row"><code>already_running</code></th><td>This project is being served in another window</td></tr>
+<tr><th scope="row"><code>no project is registered</code></th><td><code>P</code> is not set in this window, or names another folder</td></tr>
+</tbody></table></div>
+<h2 id="remove-it-or-go-back">Remove it, or go back</h2>
+<p>To remove the program, stop <code>serve</code> and delete the virtual environment, <code>swarmarium-0.5</code> in your home folder. Your project folders and the records in <code>P</code> stay where they are. To return to 0.4.0, follow <a href="upgrade.html#go-back">Go back</a>.</p>
+<h2 id="get-help">Get help</h2>
+<p>Report a problem in <a href="https://github.com/tim-osterhus/swarmarium/issues">the project's issues</a>. Say which system, Python version and agents you use, and copy the exact message. Issues are public, so leave out tokens, private paths and the contents of private orders. Never attach a records folder.</p>
+<p>Next, see <a href="capabilities.html">what 0.5.0 can and cannot do</a> and <a href="https://github.com/tim-osterhus/swarmarium/blob/v0.5.0/docs/service.md">the full guide to running a project</a>.</p>
+</main>
+<footer class="foot">
+<p>Swarmarium 0.5.0 Developer Preview. <a href="https://github.com/tim-osterhus/swarmarium/blob/v0.5.0/LICENSE">AGPL-3.0-only</a>.</p>
+<ul>
+<li><a href="https://github.com/tim-osterhus/swarmarium/releases/tag/v0.5.0">Release</a></li>
+<li><a href="https://github.com/tim-osterhus/swarmarium/tree/v0.5.0">Source</a></li>
+<li><a href="https://github.com/tim-osterhus/swarmarium/issues">Issues</a></li>
+</ul>
+</footer>
+</body>
+</html>

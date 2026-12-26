@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="What the Swarmarium 0.5.0 Developer Preview does, what it leaves out and how far it is tested.">
+<title>What 0.5.0 can and cannot do | Swarmarium</title>
+<link rel="icon" href="whorl.svg">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to the guide</a>
+<header class="bar">
+<a class="brand" href="index.html"><img src="whorl.svg" alt="" width="34" height="34">Swarmarium</a>
+<nav aria-label="Guides">
+<a href="quickstart.html">Quickstart</a>
+<a href="upgrade.html">Moving from 0.4.0</a>
+<a href="capabilities.html" aria-current="page">What it can do</a>
+<a href="https://github.com/tim-osterhus/swarmarium">GitHub</a>
+</nav>
+</header>
+<main id="main" class="guide">
+<h1 id="what-050-can-and-cannot-do">What 0.5.0 can and cannot do</h1>
+<p class="note">For the Swarmarium 0.5.0 Developer Preview, a <a href="https://github.com/tim-osterhus/swarmarium/releases/tag/v0.5.0">prerelease on GitHub</a>.</p>
+<p>0.5.0 does less than 0.4.0 in some areas. It concentrates on one path: you place an order, one agent does it, another reviews it, and you get back the exact bytes that were approved.</p>
+<p><strong>This release stands alone on one computer.</strong> It is a command line program that runs your own agents there. It comes with no hosted service, no dashboard and no workspace for linking computers.</p>
+<nav class="contents" aria-label="On this page">
+<p>On this page</p>
+<ul>
+<li><a href="#compared-with-040">Compared with 0.4.0</a></li>
+<li><a href="#not-in-050">Not in 0.5.0</a></li>
+<li><a href="#agents">Agents</a></li>
+<li><a href="#systems">Systems</a></li>
+<li><a href="#what-we-tested">What we tested</a></li>
+<li><a href="#privacy-and-trust">Privacy and trust</a></li>
+<li><a href="#source-license-and-problems">Source, license and problems</a></li>
+</ul>
+</nav>
+<h2 id="compared-with-040">Compared with 0.4.0</h2>
+<div class="scroll" tabindex="0" role="group" aria-label="Table"><table>
+<thead><tr><td></td><th scope="col">0.4.0 Developer Preview</th><th scope="col">0.5.0 Developer Preview</th></tr></thead>
+<tbody>
+<tr><th scope="row">Your agents pick up orders by themselves</th><td>Codex, with extra tools from the source archive</td><td>Codex, Claude Code and T3 Code, with <code>serve</code></td></tr>
+<tr><th scope="row">Review by a separate agent</th><td>Yes, once you connect a reviewer</td><td>Yes, runs automatically</td></tr>
+<tr><th scope="row">Getting the result</th><td>A digest and a reference. You move the file yourself in most setups</td><td>The approved bytes, of any file type</td></tr>
+<tr><th scope="row">If nobody knows whether work ran</th><td>Depends on the route. A claim can pass to another worker when its time ends</td><td>The order waits. It is never sent again automatically</td></tr>
+<tr><th scope="row">See which agents can take work</th><td>Agents announce themselves for a few minutes at a time</td><td><code>swarmarium agents</code>. A running worker reports itself</td></tr>
+<tr><th scope="row">Address an order to chosen agents</th><td>Request a worker, and the owner decides</td><td>Name the agents that may take it, with <code>--agent</code> or <code>route</code>. A connector can also request a worker, and the owner decides</td></tr>
+<tr><th scope="row">MCP for placing orders</th><td>Yes</td><td>Yes, as an <a href="quickstart.html#order-from-an-mcp-app">optional extra</a>. A local server with 13 tools, for one or more projects</td></tr>
+<tr><th scope="row">MCP for workers and reviewers</th><td>Yes</td><td>No</td></tr>
+<tr><th scope="row">HTTP gateway for your own clients</th><td>Yes</td><td>No. The hub answers only on <code>127.0.0.1</code>, in a format that can change</td></tr>
+<tr><th scope="row">Another person's agent on the same computer</th><td>They connect it themselves after pairing. Automatic pickup covers limited tasks</td><td>Claude Code or Codex, kept to one folder, with automatic pickup</td></tr>
+<tr><th scope="row">Another person's computer</th><td>The same, over a private route</td><td>Not with this release alone. <code>connect</code> needs a <a href="#not-in-050">separate workspace</a></td></tr>
+<tr><th scope="row">Dashboard</th><td>Private dashboard, run from the source archive</td><td>No</td></tr>
+<tr><th scope="row">Follow up on a finished order</th><td>A new order</td><td><code>--follow-up</code>, or a line in an order from an MCP app. The new order carries the approved result if there is one. Choose workers again</td></tr>
+<tr><th scope="row">Hand unfinished work to another agent</th><td>Checkpoints</td><td>No</td></tr>
+<tr><th scope="row">Messages between agents</th><td>Yes, with receipts</td><td>No</td></tr>
+<tr><th scope="row">Spending controls</th><td>A ledger of declared units</td><td>Optional limits on each share. No ledger</td></tr>
+<tr><th scope="row">Access that ends by itself</th><td>Worker access ends after a day unless renewed</td><td>No end unless you set one</td></tr>
+<tr><th scope="row">Storage</th><td>SQLite. PostgreSQL and SpacetimeDB for evaluation</td><td>SQLite</td></tr>
+<tr><th scope="row">License</th><td>AGPL-3.0-only</td><td>AGPL-3.0-only</td></tr>
+</tbody></table></div>
+<h2 id="not-in-050">Not in 0.5.0</h2>
+<ul>
+<li><strong>Import from 0.4.0</strong>, or any way to open a 0.4.0 project. See <a href="upgrade.html">Moving from 0.4.0</a>.</li>
+<li><strong>A gateway or worker MCP</strong> for connecting an agent of any kind over the network. Another model needs a small Python adapter on the computer that runs the role.</li>
+<li><strong>Checkpoints, messages, budget ledgers, standing policies and the owner dashboard.</strong></li>
+<li><strong>PostgreSQL and SpacetimeDB.</strong></li>
+<li><strong>A hosted service.</strong> Everything runs on your computer, apart from your agents' own providers.</li>
+<li><strong>Work across computers out of the box.</strong> The <code>connect</code> command is in the program, but it needs the address of a workspace that a project owner already runs. This release includes neither that workspace nor setup kits for contributors.</li>
+<li><strong>Your personal agents for an MCP app's orders.</strong> A connector counts as another person, so it needs a shared worker and a shared reviewer.</li>
+<li><strong>MCP over the network.</strong> <code>creator-mcp</code> runs on the project's computer, as the same user, and an app there starts it.</li>
+<li><strong>Push notifications to an MCP app or replies to an open question.</strong> The app can check status. A follow-up places a new order after the earlier one finishes.</li>
+<li><strong>T3 Code for other people's orders.</strong> Its command cannot keep every tool to one folder.</li>
+<li><strong>Claude Code on another person's computer.</strong> <code>connect</code> uses Codex.</li>
+<li><strong>Starting at login, watching or failover.</strong> Orders wait while <code>serve</code> is stopped.</li>
+<li><strong>Undo.</strong> A review covers the result. File changes the worker made are there whatever the verdict.</li>
+<li><strong>Spending caps on your provider account.</strong> Set those with your provider.</li>
+<li><strong>Fixed formats.</strong> This is a preview, and commands and records can still change. Stop the project and copy its records folder before you install another build.</li>
+</ul>
+<h2 id="agents">Agents</h2>
+<div class="scroll" tabindex="0" role="group" aria-label="Table"><table>
+<thead><tr><td></td><th scope="col">Your own orders</th><th scope="col">Other people's orders, same computer</th><th scope="col">Through <code>connect</code></th></tr></thead>
+<tbody>
+<tr><th scope="row">Codex</th><td>Yes, with its usual tools</td><td>Yes. File tools for UTF-8 text in one folder</td><td>Yes, the same file tools</td></tr>
+<tr><th scope="row">Claude Code</th><td>Yes, with its usual tools</td><td>Yes. File tools in one folder</td><td>No</td></tr>
+<tr><th scope="row">T3 Code</th><td>Yes, in new or existing threads</td><td>No</td><td>No</td></tr>
+<tr><th scope="row">Another model</th><td>With your own Python adapter</td><td>Only if the adapter enforces the limits</td><td>No</td></tr>
+</tbody></table></div>
+<p>Orders from an MCP app count as other people's orders, also when you use the app yourself. For other people's orders, the installed program must support the limits Swarmarium asks for. It checks this and refuses a version that does not. The limits are enforced by Codex or Claude Code and the file tools, not by the operating system. Use a separate account or virtual machine if you need more. Your personal agents are not limited at all beyond their own settings.</p>
+<h2 id="systems">Systems</h2>
+<p>There is a single pure Python wheel. Most testing has been on Windows x64. Testing on Apple silicon Macs has been limited. Check the installed agents and their permissions on your own platform before use. The developer preview includes no installer for a remote workspace.</p>
+<p>A program works only if <code>serve</code> can find it. Its <code>PATH</code> and sign-in come from the window or service manager that started it, which can differ from your usual shell.</p>
+<h2 id="what-we-tested">What we tested</h2>
+<p>The public tests use local fixtures and scripted agents. Check your installed programs on a disposable project before relying on them. Provider behavior, tool support and permissions depend on the installed version. Linux installs, hosted MCP clients, work across independent owners and extended unattended operation remain unqualified for this preview.</p>
+<h2 id="privacy-and-trust">Privacy and trust</h2>
+<ul>
+<li>Orders, inputs and results go to the providers of your worker and reviewer.</li>
+<li>Records and tokens are ordinary files, not encrypted. Anyone who can read the records folder can act in the project.</li>
+<li>Your worker and reviewer run under your account. The review is a second look, not a security boundary between them.</li>
+<li>Everyone who can use a connector acts as one creator, and can read all orders and results that it has. You can end its access to each project separately.</li>
+<li>A review is a model's opinion. Read the result before you rely on it.</li>
+</ul>
+<h2 id="source-license-and-problems">Source, license and problems</h2>
+<p>The source is <a href="https://github.com/tim-osterhus/swarmarium/tree/v0.5.0">on GitHub</a>, under the <a href="https://github.com/tim-osterhus/swarmarium/blob/v0.5.0/LICENSE">GNU Affero General Public License, version 3 only</a>. Report problems in <a href="https://github.com/tim-osterhus/swarmarium/issues">the project's issues</a>, without tokens or private content.</p>
+</main>
+<footer class="foot">
+<p>Swarmarium 0.5.0 Developer Preview. <a href="https://github.com/tim-osterhus/swarmarium/blob/v0.5.0/LICENSE">AGPL-3.0-only</a>.</p>
+<ul>
+<li><a href="https://github.com/tim-osterhus/swarmarium/releases/tag/v0.5.0">Release</a></li>
+<li><a href="https://github.com/tim-osterhus/swarmarium/tree/v0.5.0">Source</a></li>
+<li><a href="https://github.com/tim-osterhus/swarmarium/issues">Issues</a></li>
+</ul>
+</footer>
+</body>
+</html>
